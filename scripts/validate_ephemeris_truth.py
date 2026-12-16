@@ -126,7 +126,7 @@ def parse_sp3_file(
             )
             sec_f = float(parts[5])
             sec_i = int(sec_f)
-            usec = int(round((sec_f - sec_i) * 1e6))
+            usec = round((sec_f - sec_i) * 1e6)
             current_dt = datetime(yr, mo, dy, hr, mn, sec_i, usec, tzinfo=timezone.utc)
         elif line.startswith("P") and current_dt is not None and len(line) >= 46:
             sv = line[1:4].strip()
