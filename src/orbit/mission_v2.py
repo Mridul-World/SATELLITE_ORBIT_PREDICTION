@@ -478,6 +478,8 @@ def render_v2_mission_analysis_suite(
     chk_time: str | None = None,
 ) -> None:
     """Render v2.0 Hohmann Planner, TCA Conjunction Screening & Swath/RF Suite."""
+    import inspect
+
     import plotly.graph_objects as go
     import streamlit as st
 
@@ -488,7 +490,7 @@ def render_v2_mission_analysis_suite(
         parse_iso_utc,
     )
     from src.input_handlers.models import SatelliteInput
-    from src.propagation.tle_propagator import propagate_orekit_tle
+    from src.propagation import tle_propagator as _tle_mod
 
     if not tracks:
         return
@@ -689,12 +691,50 @@ def render_v2_mission_analysis_suite(
                 tle_line2=l2,
                 source_format="tle",
             )
-            sec_series = propagate_orekit_tle(
-                sec_input,
-                duration_s=dur_s,
-                step_s=step_s,
-                output_frame=primary_frame,
-            )
+            _prop_fn = None
+            for _cand in (
+                "propagate_orekit_tle",
+                "propagate_tle",
+                "propagate_tle_orekit",
+                "propagate_sgp4",
+                "propagate_orekit_sgp4",
+            ):
+                if hasattr(_tle_mod, _cand):
+                    _prop_fn = getattr(_tle_mod, _cand)
+                    break
+            if _prop_fn is None:
+                _fns = [
+                    fn
+                    for nm, fn in inspect.getmembers(_tle_mod, inspect.isfunction)
+                    if not nm.startswith("_") and "propagat" in nm.lower()
+                ]
+                if not _fns:
+                    raise ImportError(
+                        "No TLE propagation function found in tle_propagator."
+                    )
+                _prop_fn = _fns[0]
+
+            _sig = inspect.signature(_prop_fn)
+            _kw: dict[str, Any] = {}
+            for _pname in _sig.parameters:
+                if _pname in ("satellite", "sat", "satellite_input", "input_data"):
+                    _kw[_pname] = sec_input
+                elif _pname == "tle_line1":
+                    _kw[_pname] = l1
+                elif _pname == "tle_line2":
+                    _kw[_pname] = l2
+                elif _pname == "epoch":
+                    _kw[_pname] = primary_states[0].epoch
+                elif _pname == "duration_s":
+                    _kw[_pname] = dur_s
+                elif _pname == "step_s":
+                    _kw[_pname] = step_s
+                elif _pname in ("output_frame", "coordinate_frame", "frame"):
+                    _kw[_pname] = primary_frame
+            if _kw:
+                sec_series = _prop_fn(**_kw)
+            else:
+                sec_series = _prop_fn(sec_input, dur_s, step_s)
             sec_states = sec_series.segments[0].states
             sec_epochs = [parse_iso_utc(s.epoch) for s in sec_states]
 
@@ -704,7 +744,7 @@ def render_v2_mission_analysis_suite(
                 primary_frame=primary_frame,
                 secondary_states=sec_states,
                 secondary_epochs=sec_epochs,
-                secondary_frame=primary_frame,
+                secondary_frame=getattr(sec_series, "coordinate_frame", primary_frame),
                 primary_name=primary_label,
                 secondary_name=sec_name,
                 num_samples=int(num_tca_samples),
