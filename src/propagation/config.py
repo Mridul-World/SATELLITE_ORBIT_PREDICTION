@@ -10,6 +10,38 @@ from pydantic import BaseModel, Field
 class OrekitPropagatorConfig(BaseModel):
     """Full configurable physical, integrator, atmosphere, tide, maneuver, and event settings."""
 
+    @classmethod
+    def high_accuracy(cls, **overrides: object) -> OrekitPropagatorConfig:
+        """Maximum-fidelity 50x50 geopotential, NRLMSISE-00, tides, N-body & albedo preset."""
+        defaults: dict[str, object] = {
+            "integrator_type": "dormand_prince_853",
+            "min_step_s": 1e-4,
+            "max_step_s": 60.0,
+            "position_tolerance_m": 1e-4,
+            "iers_conventions": "IERS_2010",
+            "gravity_degree": 50,
+            "gravity_order": 50,
+            "enable_solid_tides": True,
+            "enable_ocean_tides": True,
+            "ocean_tides_degree": 4,
+            "ocean_tides_order": 4,
+            "enable_drag": True,
+            "atmosphere_model": "nrlmsise00",
+            "space_weather_source": "MSAFE_AVERAGE",
+            "enable_srp": True,
+            "enable_knocke_albedo_ir": True,
+            "enable_sun_gravity": True,
+            "enable_moon_gravity": True,
+            "enable_jupiter_gravity": True,
+            "enable_venus_gravity": True,
+            "enable_mars_gravity": True,
+            "enable_relativity": True,
+            "dsst_propagation_type": "OSCULATING",
+            "dsst_initial_state_type": "OSCULATING",
+        }
+        defaults.update(overrides)
+        return cls(**defaults)
+
     integrator_type: Literal[
         "dormand_prince_853",
         "dormand_prince_54",
