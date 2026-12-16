@@ -1,11 +1,15 @@
-"""Mission Orbit Visualizer, Ground-Track CSV, Orbit Determination & 1-Year Decay Suite."""
+"""Live Multi-Format Fetch, Moving Orbit Visualizer, Ground-Track CSV, OD & 1-Yr Decay UI."""
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
 import json
 import math
+import re
 from typing import Any
+import urllib.error
+import urllib.request
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import pandas as pd
@@ -26,6 +30,17 @@ YEAR_SECONDS = 365.25 * 86400.0
 CHENNAI_LAT = 13.082
 CHENNAI_LON = 80.270
 CHENNAI_ALT_M = 50.0
+
+LIVE_SATELLITE_CATALOG: dict[str, int] = {
+    "ISS (ZARYA) — NORAD 25544 (LEO 418 km)": 25544,
+    "SENTINEL-6A — NORAD 46984 (LEO 1,336 km Precision Altimetry)": 46984,
+    "CARTOSAT-3 — NORAD 44804 (ISRO Sun-Sync 509 km)": 44804,
+    "EOS-06 / OCEANSAT-3 — NORAD 54361 (ISRO Sun-Sync 742 km)": 54361,
+    "IRNSS-1I / NAVIC — NORAD 43286 (ISRO IGSO 35,786 km)": 43286,
+    "GPS BIIF-12 (PRN 09) — NORAD 41019 (MEO 20,200 km)": 41019,
+    "STARLINK-30062 — NORAD 57482 (LEO Constellation)": 57482,
+    "Custom NORAD Catalog ID": 0,
+}
 
 
 def apply_high_accuracy_hook() -> None:
@@ -72,6 +87,413 @@ def apply_high_accuracy_hook() -> None:
 
         _wrapped_propagate._ultra_wrapped = True  # type: ignore[attr-defined]
         num_mod.propagate_orekit_numerical = _wrapped_propagate
+
+
+def _fetch_url_text(url: str, timeout_s: float = 10.0) -> str:
+    """Fetch UTF-8 text from an HTTPS endpoint with a descriptive User-Agent."""
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "OrbitDynamicsConsole/2.0 (Astrodynamics Research)"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
+        return resp.read().decode("utf-8", errors="replace")
+
+
+def _fetch_live_noaa_space_weather() -> dict[str, Any]:
+    """Fetch real-time F10.7 solar flux and planetary Kp/Ap from NOAA SWPC JSON feeds."""
+    f107_val = 100.0
+    kp_val = 2.0
+    ap_val = 7.0
+    flux_time = "Fallback (Dec 2026 Nominal)"
+    status = "Cached Nominal"
+
+    try:
+        flux_raw = _fetch_url_text(
+            "https://services.swpc.noaa.gov/json/f107_cm_flux.json", 6.0
+        )
+        flux_list = json.loads(flux_raw)
+        if isinstance(flux_list, list) and flux_list:
+            latest_flux = flux_list[-1]
+            f107_val = float(latest_flux.get("flux", 100.0))
+            flux_time = str(latest_flux.get("time_tag", "Latest NOAA"))
+
+        kp_raw = _fetch_url_text(
+            "https://services.swpc.noaa.gov/products/noaa-planetary-k-index.json", 6.0
+        )
+        kp_rows = json.loads(kp_raw)
+        if isinstance(kp_rows, list) and len(kp_rows) > 1:
+            latest_kp = kp_rows[-1]
+            kp_val = float(latest_kp[1])
+            kp_to_ap = {
+                0: 0,
+                1: 4,
+                2: 7,
+                3: 15,
+                4: 27,
+                5: 48,
+                6: 80,
+                7: 140,
+                8: 240,
+                9: 400,
+            }
+            ap_val = float(kp_to_ap.get(min(9, max(0, round(kp_val))), 7))
+        status = "Live NOAA SWPC"
+    except (
+        urllib.error.URLError,
+        TimeoutError,
+        ValueError,
+        KeyError,
+        json.JSONDecodeError,
+        OSError,
+    ):
+        status = "Offline Nominal Fallback"
+
+    return {
+        "status": status,
+        "f107": round(f107_val, 1),
+        "kp": round(kp_val, 2),
+        "ap": round(ap_val, 1),
+        "timestamp": flux_time,
+    }
+
+
+def _kepler_elements_to_gcrf(
+    mean_motion_rev_day: float,
+    ecc: float,
+    inc_deg: float,
+    raan_deg: float,
+    argp_deg: float,
+    mean_anom_deg: float,
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Convert mean orbital elements to instantaneous GCRF position (m), velocity (m/s), and a (km)."""
+    n_rad_s = mean_motion_rev_day * 2.0 * math.pi / 86400.0
+    a_m = (MU_EARTH / (n_rad_s * n_rad_s)) ** (1.0 / 3.0)
+
+    m_rad = math.radians(mean_anom_deg % 360.0)
+    e_anom = m_rad if ecc < 0.8 else math.pi
+    for _ in range(15):
+        f_val = e_anom - ecc * math.sin(e_anom) - m_rad
+        f_der = 1.0 - ecc * math.cos(e_anom)
+        e_anom -= f_val / max(f_der, 1e-12)
+
+    sin_nu = (math.sqrt(max(0.0, 1.0 - ecc * ecc)) * math.sin(e_anom)) / (
+        1.0 - ecc * math.cos(e_anom)
+    )
+    cos_nu = (math.cos(e_anom) - ecc) / (1.0 - ecc * math.cos(e_anom))
+    nu_rad = math.atan2(sin_nu, cos_nu)
+
+    p_m = a_m * (1.0 - ecc * ecc)
+    r_mag = p_m / (1.0 + ecc * math.cos(nu_rad))
+    r_pqw = np.array(
+        [r_mag * math.cos(nu_rad), r_mag * math.sin(nu_rad), 0.0], dtype=float
+    )
+    v_scale = math.sqrt(MU_EARTH / p_m)
+    v_pqw = np.array(
+        [-v_scale * math.sin(nu_rad), v_scale * (ecc + math.cos(nu_rad)), 0.0],
+        dtype=float,
+    )
+
+    raan = math.radians(raan_deg)
+    inc = math.radians(inc_deg)
+    argp = math.radians(argp_deg)
+    c_o, s_o = math.cos(raan), math.sin(raan)
+    c_i, s_i = math.cos(inc), math.sin(inc)
+    c_w, s_w = math.cos(argp), math.sin(argp)
+
+    rot = np.array(
+        [
+            [c_o * c_w - s_o * s_w * c_i, -c_o * s_w - s_o * c_w * c_i, s_o * s_i],
+            [s_o * c_w + c_o * s_w * c_i, -s_o * s_w + c_o * c_w * c_i, -c_o * s_i],
+            [s_w * s_i, c_w * s_i, c_i],
+        ],
+        dtype=float,
+    )
+    return rot @ r_pqw, rot @ v_pqw, a_m / 1000.0
+
+
+def _omm_record_to_bundle(
+    omm: dict[str, Any], source_format_label: str
+) -> dict[str, Any]:
+    """Convert a parsed CCSDS OMM dictionary into a 6-DOF GCRF SatelliteInput + multi-format views."""
+    epoch_raw = str(omm["EPOCH"]).strip()
+    epoch_iso = epoch_raw if epoch_raw.endswith("Z") else f"{epoch_raw}Z"
+    mm = float(omm["MEAN_MOTION"])
+    ecc = float(omm["ECCENTRICITY"])
+    inc = float(omm["INCLINATION"])
+    raan = float(omm["RA_OF_ASC_NODE"])
+    argp = float(omm["ARG_OF_PERICENTER"])
+    ma = float(omm["MEAN_ANOMALY"])
+    bstar = float(omm.get("BSTAR", 0.0001))
+    sat_name = str(omm.get("OBJECT_NAME", "LIVE-SAT")).strip()
+    norad_id = int(omm.get("NORAD_CAT_ID", 0))
+
+    r_gcrf, v_gcrf, a_km = _kepler_elements_to_gcrf(mm, ecc, inc, raan, argp, ma)
+    sat_input = SatelliteInput(
+        satellite_name=sat_name,
+        epoch=epoch_iso,
+        coordinate_frame="GCRF",
+        position_m=Vector3D(x=float(r_gcrf[0]), y=float(r_gcrf[1]), z=float(r_gcrf[2])),
+        velocity_m_s=Vector3D(
+            x=float(v_gcrf[0]), y=float(v_gcrf[1]), z=float(v_gcrf[2])
+        ),
+        source_format="manual",
+    )
+
+    xml_str = (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        '<omm id="CCSDS_OMM_VERS" version="2.0">\n'
+        "  <body><segment>\n"
+        f"    <metadata><OBJECT_NAME>{sat_name}</OBJECT_NAME></metadata>\n"
+        "    <data>\n"
+        "      <meanElements>\n"
+        f"        <EPOCH>{epoch_iso}</EPOCH>\n"
+        f"        <MEAN_MOTION>{mm:.8f}</MEAN_MOTION>\n"
+        f"        <ECCENTRICITY>{ecc:.7f}</ECCENTRICITY>\n"
+        f"        <INCLINATION>{inc:.4f}</INCLINATION>\n"
+        f"        <RA_OF_ASC_NODE>{raan:.4f}</RA_OF_ASC_NODE>\n"
+        f"        <ARG_OF_PERICENTER>{argp:.4f}</ARG_OF_PERICENTER>\n"
+        f"        <MEAN_ANOMALY>{ma:.4f}</MEAN_ANOMALY>\n"
+        "      </meanElements>\n"
+        "      <tleParameters>\n"
+        f"        <NORAD_CAT_ID>{norad_id}</NORAD_CAT_ID>\n"
+        f"        <BSTAR>{bstar:.8f}</BSTAR>\n"
+        "      </tleParameters>\n"
+        "    </data>\n"
+        "  </segment></body>\n"
+        "</omm>"
+    )
+
+    oem_str = (
+        "CCSDS_OEM_VERS = 2.0\n"
+        f"CREATION_DATE = {datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}\n"
+        "ORIGINATOR = AGNIKUL-ORBIT-CONSOLE\n"
+        "META_START\n"
+        f"OBJECT_NAME = {sat_name}\n"
+        f"OBJECT_ID = {omm.get('OBJECT_ID', '2026-000A')}\n"
+        "CENTER_NAME = EARTH\n"
+        "REF_FRAME = GCRF\n"
+        "TIME_SYSTEM = UTC\n"
+        f"START_TIME = {epoch_iso}\n"
+        f"STOP_TIME = {epoch_iso}\n"
+        "META_STOP\n\n"
+        f"{epoch_iso.replace('Z', '')} "
+        f"{r_gcrf[0] / 1000.0:.6f} {r_gcrf[1] / 1000.0:.6f} {r_gcrf[2] / 1000.0:.6f} "
+        f"{v_gcrf[0] / 1000.0:.6f} {v_gcrf[1] / 1000.0:.6f} {v_gcrf[2] / 1000.0:.6f}"
+    )
+
+    state_json_str = json.dumps(
+        {
+            "satellite_name": sat_name,
+            "norad_cat_id": norad_id,
+            "epoch_utc": epoch_iso,
+            "coordinate_frame": "GCRF",
+            "position_m": {
+                "x": round(float(r_gcrf[0]), 3),
+                "y": round(float(r_gcrf[1]), 3),
+                "z": round(float(r_gcrf[2]), 3),
+            },
+            "velocity_m_s": {
+                "x": round(float(v_gcrf[0]), 5),
+                "y": round(float(v_gcrf[1]), 5),
+                "z": round(float(v_gcrf[2]), 5),
+            },
+            "keplerian": {
+                "semi_major_axis_km": round(a_km, 3),
+                "mean_altitude_km": round(a_km - RE_WGS84 / 1000.0, 3),
+                "eccentricity": round(ecc, 7),
+                "inclination_deg": round(inc, 4),
+                "raan_deg": round(raan, 4),
+                "arg_perigee_deg": round(argp, 4),
+                "mean_anomaly_deg": round(ma, 4),
+            },
+        },
+        indent=2,
+    )
+
+    return {
+        "satellite_input": sat_input,
+        "source_format": source_format_label,
+        "norad_id": norad_id,
+        "mean_alt_km": a_km - RE_WGS84 / 1000.0,
+        "speed_km_s": float(np.linalg.norm(v_gcrf)) / 1000.0,
+        "inclination_deg": inc,
+        "eccentricity": ecc,
+        "omm_json": json.dumps(omm, indent=2),
+        "omm_xml": xml_str,
+        "ccsds_oem": oem_str,
+        "state_json": state_json_str,
+    }
+
+
+def _parse_omm_xml_to_dict(xml_text: str) -> dict[str, Any]:
+    """Parse CCSDS OMM XML string into an OMM element dictionary."""
+    root = ET.fromstring(xml_text.strip())
+    data: dict[str, str] = {}
+    for elem in root.iter():
+        tag = elem.tag.split("}")[-1]
+        if elem.text and elem.text.strip():
+            data[tag] = elem.text.strip()
+    return {
+        "OBJECT_NAME": data.get("OBJECT_NAME", "OMM-XML-SAT"),
+        "NORAD_CAT_ID": int(float(data.get("NORAD_CAT_ID", 0))),
+        "EPOCH": data["EPOCH"],
+        "MEAN_MOTION": float(data["MEAN_MOTION"]),
+        "ECCENTRICITY": float(data["ECCENTRICITY"]),
+        "INCLINATION": float(data["INCLINATION"]),
+        "RA_OF_ASC_NODE": float(data["RA_OF_ASC_NODE"]),
+        "ARG_OF_PERICENTER": float(data["ARG_OF_PERICENTER"]),
+        "MEAN_ANOMALY": float(data["MEAN_ANOMALY"]),
+        "BSTAR": float(data.get("BSTAR", 0.0001)),
+    }
+
+
+def _parse_custom_multiformat_text(raw_text: str, fmt_choice: str) -> dict[str, Any]:
+    """Parse pasted OMM JSON, OMM XML, CCSDS OEM, or Cartesian CSV into a GCRF bundle."""
+    text = raw_text.strip()
+    if not text:
+        raise ValueError("Input text box is empty.")
+
+    if fmt_choice == "CCSDS OMM JSON":
+        parsed = json.loads(text)
+        record = parsed[0] if isinstance(parsed, list) else parsed
+        return _omm_record_to_bundle(record, "CCSDS OMM JSON (Imported)")
+
+    if fmt_choice == "CCSDS OMM XML":
+        record = _parse_omm_xml_to_dict(text)
+        return _omm_record_to_bundle(record, "CCSDS OMM XML (Imported)")
+
+    if fmt_choice == "CCSDS OEM Ephemeris":
+        sat_name = "CCSDS-OEM-SAT"
+        ref_frame = "GCRF"
+        state_row: list[str] | None = None
+        for line in text.splitlines():
+            clean = line.strip()
+            if not clean or clean.startswith("COMMENT"):
+                continue
+            if clean.startswith("OBJECT_NAME"):
+                sat_name = clean.split("=", 1)[1].strip()
+            elif clean.startswith("REF_FRAME"):
+                ref_frame = clean.split("=", 1)[1].strip().upper()
+            elif re.match(r"^\d{4}-\d{2}-\d{2}T", clean):
+                parts = clean.split()
+                if len(parts) >= 7:
+                    state_row = parts[:7]
+                    break
+        if state_row is None:
+            raise ValueError(
+                "No state vector row (YYYY-MM-DDTHH:MM:SS X Y Z VX VY VZ) found."
+            )
+        epoch_iso = state_row[0] if state_row[0].endswith("Z") else f"{state_row[0]}Z"
+        rx, ry, rz = (
+            float(state_row[1]) * 1000.0,
+            float(state_row[2]) * 1000.0,
+            float(state_row[3]) * 1000.0,
+        )
+        vx, vy, vz = (
+            float(state_row[4]) * 1000.0,
+            float(state_row[5]) * 1000.0,
+            float(state_row[6]) * 1000.0,
+        )
+        frame_valid = ref_frame if ref_frame in {"GCRF", "ITRF", "TEME"} else "GCRF"
+        sat_input = SatelliteInput(
+            satellite_name=sat_name,
+            epoch=epoch_iso,
+            coordinate_frame=frame_valid,
+            position_m=Vector3D(x=rx, y=ry, z=rz),
+            velocity_m_s=Vector3D(x=vx, y=vy, z=vz),
+            source_format="manual",
+        )
+        r_km = math.sqrt(rx * rx + ry * ry + rz * rz) / 1000.0
+        v_km_s = math.sqrt(vx * vx + vy * vy + vz * vz) / 1000.0
+        return {
+            "satellite_input": sat_input,
+            "source_format": f"CCSDS OEM ({frame_valid})",
+            "norad_id": 0,
+            "mean_alt_km": r_km - RE_WGS84 / 1000.0,
+            "speed_km_s": v_km_s,
+            "inclination_deg": 0.0,
+            "eccentricity": 0.0,
+            "omm_json": json.dumps(
+                {"note": "Imported directly from CCSDS OEM state vector"}
+            ),
+            "omm_xml": "<!-- Imported directly from CCSDS OEM state vector -->",
+            "ccsds_oem": text,
+            "state_json": json.dumps(
+                {
+                    "satellite_name": sat_name,
+                    "epoch_utc": epoch_iso,
+                    "coordinate_frame": frame_valid,
+                    "position_m": {"x": rx, "y": ry, "z": rz},
+                    "velocity_m_s": {"x": vx, "y": vy, "z": vz},
+                },
+                indent=2,
+            ),
+        }
+
+    rows = [r.strip().split(",") for r in text.splitlines() if r.strip()]
+    data_rows = [
+        r for r in rows if len(r) >= 7 and not r[0].lower().startswith("epoch")
+    ]
+    if not data_rows:
+        raise ValueError(
+            "Provide at least one CSV row: epoch_utc,x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s"
+        )
+    row0 = data_rows[0]
+    epoch_iso = row0[0].strip()
+    if not epoch_iso.endswith("Z"):
+        epoch_iso += "Z"
+    rx, ry, rz = float(row0[1]), float(row0[2]), float(row0[3])
+    vx, vy, vz = float(row0[4]), float(row0[5]), float(row0[6])
+    sat_input = SatelliteInput(
+        satellite_name="CUSTOM-GCRF-STATE",
+        epoch=epoch_iso,
+        coordinate_frame="GCRF",
+        position_m=Vector3D(x=rx, y=ry, z=rz),
+        velocity_m_s=Vector3D(x=vx, y=vy, z=vz),
+        source_format="manual",
+    )
+    r_km = math.sqrt(rx * rx + ry * ry + rz * rz) / 1000.0
+    v_km_s = math.sqrt(vx * vx + vy * vy + vz * vz) / 1000.0
+    return {
+        "satellite_input": sat_input,
+        "source_format": "GCRF Cartesian CSV",
+        "norad_id": 0,
+        "mean_alt_km": r_km - RE_WGS84 / 1000.0,
+        "speed_km_s": v_km_s,
+        "inclination_deg": 0.0,
+        "eccentricity": 0.0,
+        "omm_json": json.dumps({"note": "Imported directly from GCRF Cartesian CSV"}),
+        "omm_xml": "<!-- Imported directly from GCRF Cartesian CSV -->",
+        "ccsds_oem": text,
+        "state_json": json.dumps(
+            {
+                "satellite_name": "CUSTOM-GCRF-STATE",
+                "epoch_utc": epoch_iso,
+                "coordinate_frame": "GCRF",
+                "position_m": {"x": rx, "y": ry, "z": rz},
+                "velocity_m_s": {"x": vx, "y": vy, "z": vz},
+            },
+            indent=2,
+        ),
+    }
+
+
+def _fetch_live_celestrak_bundle(norad_id: int, api_format: str) -> dict[str, Any]:
+    """Fetch live orbital state from CelesTrak GP API in OMM JSON or OMM XML format."""
+    fmt_param = "XML" if api_format == "CCSDS OMM XML" else "JSON"
+    url = f"https://celestrak.org/NORAD/elements/gp.php?CATNR={norad_id}&FORMAT={fmt_param}"
+    raw = _fetch_url_text(url, timeout_s=10.0)
+    if "No GP data found" in raw:
+        raise ValueError(
+            f"NORAD Catalog ID {norad_id} returned no GP data from CelesTrak."
+        )
+    if fmt_param == "XML":
+        record = _parse_omm_xml_to_dict(raw)
+        return _omm_record_to_bundle(record, "Live CelesTrak CCSDS OMM XML")
+    parsed = json.loads(raw)
+    if not isinstance(parsed, list) or not parsed:
+        raise ValueError(f"Unexpected JSON payload for NORAD {norad_id}.")
+    return _omm_record_to_bundle(parsed[0], "Live CelesTrak CCSDS OMM JSON")
 
 
 def classify_ground_destination(lat_deg: float, lon_deg: float) -> str:
@@ -301,7 +723,7 @@ def _find_active_ephemeris() -> Any | None:
 
 
 def _run_preset_propagation(preset: str, duration_days: float, step_s: float) -> Any:
-    """Run a clean Orekit numerical propagation for the selected preset in Tab 1."""
+    """Run a clean Orekit numerical propagation for the selected preset in Tab 2."""
     epoch0 = "2026-12-16T00:00:00Z"
     if preset.startswith("MEO"):
         r_m = 26_559_700.0
@@ -684,13 +1106,300 @@ def _build_animated_ground_track_figure(
     return fig
 
 
-def render_orbit_determination_section() -> None:
-    """Render 4-tab Interactive Moving Orbit, Ground-Track CSV, OD & 1-Yr Decay UI."""
-    st.divider()
-    st.header("Interactive Moving Orbit, Ground-Track CSV & Astrodynamics Suite")
+def _render_live_multiformat_tab() -> None:
+    """Render Live Multi-Format Data Fetcher (OMM JSON/XML, OEM, CSV) + Numerical Propagator."""
+    st.subheader(
+        "Live Satellite Data Fetcher (Non-TLE Formats) & Numerical Propagation"
+    )
+    st.caption(
+        "Fetch live orbital state vectors and CCSDS Orbit Mean-Elements Messages (OMM JSON / XML) "
+        "plus live NOAA space weather, convert to 6-DOF GCRF Cartesian coordinates, and propagate "
+        "with Orekit Numerical (Full Force Models)."
+    )
 
-    tab_orbit, tab_csv, tab_od, tab_decay = st.tabs(
+    col_in, col_out = st.columns([1.05, 1.45], gap="large")
+
+    with col_in:
+        ingest_mode = st.radio(
+            "Data Acquisition Mode",
+            [
+                "Live CelesTrak GP API + NOAA Space Weather",
+                "Paste / Import Non-TLE Format (OMM JSON, OMM XML, CCSDS OEM, Cartesian CSV)",
+            ],
+            key="live_ingest_mode",
+        )
+
+        if ingest_mode.startswith("Live"):
+            sat_choice = st.selectbox(
+                "Target Satellite",
+                list(LIVE_SATELLITE_CATALOG.keys()),
+                key="live_sat_choice",
+            )
+            norad_id = LIVE_SATELLITE_CATALOG[sat_choice]
+            if norad_id == 0:
+                norad_id = int(
+                    st.number_input(
+                        "Enter NORAD Catalog ID",
+                        min_value=1,
+                        max_value=999999,
+                        value=25544,
+                        step=1,
+                        key="live_custom_norad",
+                    )
+                )
+            api_fmt = st.selectbox(
+                "CelesTrak Wire Format",
+                ["CCSDS OMM JSON", "CCSDS OMM XML"],
+                key="live_api_fmt",
+            )
+            use_live_noaa = st.checkbox(
+                "Fetch Live NOAA SWPC Solar Flux (F10.7) & Geomagnetic Ap",
+                value=True,
+                key="live_use_noaa",
+            )
+            fetch_clicked = st.button(
+                "🌐 Fetch Live State & Convert to GCRF",
+                type="primary",
+                use_container_width=True,
+            )
+
+            if fetch_clicked:
+                with st.spinner(f"Fetching live {api_fmt} for NORAD {norad_id}..."):
+                    try:
+                        bundle = _fetch_live_celestrak_bundle(norad_id, api_fmt)
+                        sw = (
+                            _fetch_live_noaa_space_weather()
+                            if use_live_noaa
+                            else {
+                                "status": "Nominal Default",
+                                "f107": 100.0,
+                                "kp": 2.0,
+                                "ap": 8.0,
+                                "timestamp": "Default",
+                            }
+                        )
+                        bundle["space_weather"] = sw
+                        st.session_state["live_fetched_bundle"] = bundle
+                        st.success(
+                            f"Fetched {bundle['satellite_input'].satellite_name} "
+                            f"({bundle['source_format']})"
+                        )
+                    except (
+                        urllib.error.URLError,
+                        TimeoutError,
+                        ValueError,
+                        KeyError,
+                        json.JSONDecodeError,
+                        OSError,
+                    ) as exc:
+                        st.error(f"Live fetch failed: {exc}")
+        else:
+            paste_fmt = st.selectbox(
+                "Input Format",
+                [
+                    "CCSDS OMM JSON",
+                    "CCSDS OMM XML",
+                    "CCSDS OEM Ephemeris",
+                    "GCRF Cartesian State Vector (CSV)",
+                ],
+                key="paste_multiformat_type",
+            )
+            default_samples = {
+                "CCSDS OMM JSON": json.dumps(
+                    {
+                        "OBJECT_NAME": "CARTOSAT-3",
+                        "OBJECT_ID": "2019-081A",
+                        "NORAD_CAT_ID": 44804,
+                        "EPOCH": "2026-12-16T06:00:00.000Z",
+                        "MEAN_MOTION": 15.192415,
+                        "ECCENTRICITY": 0.00112,
+                        "INCLINATION": 97.5012,
+                        "RA_OF_ASC_NODE": 58.24,
+                        "ARG_OF_PERICENTER": 112.40,
+                        "MEAN_ANOMALY": 247.80,
+                        "BSTAR": 0.000085,
+                    },
+                    indent=2,
+                ),
+                "CCSDS OMM XML": (
+                    '<?xml version="1.0" encoding="UTF-8"?>\n'
+                    '<omm id="CCSDS_OMM_VERS" version="2.0">\n'
+                    "  <body><segment>\n"
+                    "    <metadata><OBJECT_NAME>SENTINEL-6A</OBJECT_NAME></metadata>\n"
+                    "    <data><meanElements>\n"
+                    "      <EPOCH>2026-12-16T04:12:00.000Z</EPOCH>\n"
+                    "      <MEAN_MOTION>12.809321</MEAN_MOTION>\n"
+                    "      <ECCENTRICITY>0.000185</ECCENTRICITY>\n"
+                    "      <INCLINATION>66.0412</INCLINATION>\n"
+                    "      <RA_OF_ASC_NODE>210.45</RA_OF_ASC_NODE>\n"
+                    "      <ARG_OF_PERICENTER>92.10</ARG_OF_PERICENTER>\n"
+                    "      <MEAN_ANOMALY>180.25</MEAN_ANOMALY>\n"
+                    "    </meanElements></data>\n"
+                    "  </segment></body>\n"
+                    "</omm>"
+                ),
+                "CCSDS OEM Ephemeris": (
+                    "CCSDS_OEM_VERS = 2.0\n"
+                    "OBJECT_NAME = AGNIKUL-STAGE2-TEST\n"
+                    "REF_FRAME = GCRF\n"
+                    "2026-12-16T00:00:00.000 6828.137000 0.000000 0.000000 "
+                    "0.000000 4.745210 5.987340\n"
+                ),
+                "GCRF Cartesian State Vector (CSV)": (
+                    "epoch_utc,x_m,y_m,z_m,vx_m_s,vy_m_s,vz_m_s\n"
+                    "2026-12-16T00:00:00Z,6878137.0,0.0,0.0,0.0,-1028.150,7540.120\n"
+                ),
+            }
+            raw_payload = st.text_area(
+                f"Paste {paste_fmt} Payload",
+                value=default_samples[paste_fmt],
+                height=190,
+                key="paste_multiformat_text",
+            )
+            parse_clicked = st.button(
+                "Parse & Convert to 6-DOF GCRF State",
+                type="primary",
+                use_container_width=True,
+            )
+            if parse_clicked:
+                try:
+                    bundle = _parse_custom_multiformat_text(raw_payload, paste_fmt)
+                    bundle["space_weather"] = {
+                        "status": "Nominal Default",
+                        "f107": 100.0,
+                        "kp": 2.0,
+                        "ap": 8.0,
+                        "timestamp": "Manual Input",
+                    }
+                    st.session_state["live_fetched_bundle"] = bundle
+                    st.success(
+                        f"Parsed {bundle['satellite_input'].satellite_name} successfully."
+                    )
+                except (
+                    ValueError,
+                    KeyError,
+                    json.JSONDecodeError,
+                    ET.ParseError,
+                ) as exc:
+                    st.error(f"Parse error: {exc}")
+
+    with col_out:
+        bundle = st.session_state.get("live_fetched_bundle")
+        if bundle is None:
+            st.info(
+                "Select a live satellite (such as **ISS**, **SENTINEL-6A**, **CARTOSAT-3**, or "
+                "**NAVIC**) on the left and click **Fetch Live State & Convert to GCRF**, or "
+                "paste any **OMM JSON / OMM XML / CCSDS OEM / GCRF CSV** state vector."
+            )
+            return
+
+        sat_obj: SatelliteInput = bundle["satellite_input"]
+        sw = bundle.get(
+            "space_weather", {"f107": 100.0, "ap": 8.0, "status": "Nominal"}
+        )
+
+        m1, m2, m3, m4 = st.columns(4)
+        m1.metric("Satellite", sat_obj.satellite_name)
+        m2.metric("Mean Altitude", f"{bundle['mean_alt_km']:,.2f} km")
+        m3.metric("Inertial Speed", f"{bundle['speed_km_s']:.3f} km/s")
+        m4.metric(
+            "Solar Flux F10.7",
+            f"{sw['f107']} sfu",
+            delta=f"Ap={sw['ap']} ({sw['status']})",
+        )
+
+        st.markdown("**Numerical Propagation Settings for This Live State Vector**")
+        p1, p2, p3, p4 = st.columns(4)
+        num_days = float(
+            p1.number_input(
+                "Duration (days)", min_value=0.1, max_value=30.0, value=1.0, step=0.5
+            )
+        )
+        num_step = float(
+            p2.number_input(
+                "Output Step (s)",
+                min_value=30.0,
+                max_value=3600.0,
+                value=120.0,
+                step=30.0,
+            )
+        )
+        num_deg = int(
+            p3.selectbox("Gravity Model", [12, 20, 36], index=1, key="live_num_deg")
+        )
+        enable_drag = p4.checkbox(
+            "NRLMSISE-00 Drag",
+            value=bool(bundle["mean_alt_km"] < 1500.0),
+            key="live_num_drag",
+        )
+
+        if st.button(
+            "🚀 Propagate Live Satellite with Orekit Numerical (Full Force Models)",
+            type="primary",
+            use_container_width=True,
+        ):
+            with st.spinner(
+                f"Propagating {sat_obj.satellite_name} for {num_days} day(s) via Orekit Numerical..."
+            ):
+                cfg = num_mod.OrekitPropagatorConfig(
+                    gravity_degree=num_deg,
+                    gravity_order=num_deg,
+                    enable_drag=enable_drag,
+                    atmosphere_model="nrlmsise00",
+                    space_weather_source="CUSTOM_FLUX",
+                    solar_f107_daily=float(sw["f107"]),
+                    solar_f107_mean=float(sw["f107"]),
+                    geomagnetic_ap=float(sw["ap"]),
+                    enable_srp=True,
+                    enable_sun_gravity=True,
+                    enable_moon_gravity=True,
+                    enable_relativity=True,
+                )
+                ephem = num_mod.propagate_orekit_numerical(
+                    sat_obj,
+                    duration_s=num_days * 86400.0,
+                    step_s=num_step,
+                    config=cfg,
+                )
+                st.session_state["latest_propagated_ephemeris"] = ephem
+                df_live = _compute_ground_track_dataframe(
+                    ephem.segments[0].states, sat_obj.satellite_name
+                )
+                st.session_state["latest_ground_track_df"] = df_live
+                st.success(
+                    f"Numerical propagation complete ({len(df_live):,} points)! "
+                    f"Final position: {df_live['Latitude (deg)'].iloc[-1]:.3f}°, "
+                    f"{df_live['Longitude (deg)'].iloc[-1]:.3f}° "
+                    f"({df_live['Destination / Overflight Region'].iloc[-1]}). "
+                    "Switch to Tab 2 for the 3D Moving Orbit or Tab 3 to download the CSV."
+                )
+
+        fmt_t1, fmt_t2, fmt_t3, fmt_t4 = st.tabs(
+            [
+                "GCRF State JSON",
+                "CCSDS OMM JSON",
+                "CCSDS OMM XML",
+                "CCSDS OEM Ephemeris",
+            ]
+        )
+        with fmt_t1:
+            st.code(bundle["state_json"], language="json")
+        with fmt_t2:
+            st.code(bundle["omm_json"], language="json")
+        with fmt_t3:
+            st.code(bundle["omm_xml"], language="xml")
+        with fmt_t4:
+            st.code(bundle["ccsds_oem"], language="text")
+
+
+def render_orbit_determination_section() -> None:
+    """Render 5-tab Live Multi-Format Fetch, Moving Orbit, Ground-Track CSV, OD & 1-Yr Decay UI."""
+    st.divider()
+    st.header("Live Multi-Format Ingestion, Moving Orbit & Astrodynamics Suite")
+
+    tab_live, tab_orbit, tab_csv, tab_od, tab_decay = st.tabs(
         [
+            "📡 Live Multi-Format Fetch & Numerical",
             "🛰️ Interactive Moving Orbit (3D + Ground Track)",
             "📍 Exact Lat / Lon / Destination & CSV Export",
             "🎯 Batch-LS Orbit Determination",
@@ -698,12 +1407,15 @@ def render_orbit_determination_section() -> None:
         ]
     )
 
+    with tab_live:
+        _render_live_multiformat_tab()
+
     with tab_orbit:
         c_src, c_dur, c_step, c_btn = st.columns([1.4, 0.8, 0.8, 1.0])
         preset_choice = c_src.selectbox(
             "Orbit Trajectory Source",
             [
-                "Use Active Sidebar Propagation (if run)",
+                "Use Active Propagated Orbit (Live / Sidebar)",
                 "MEO Navigation Satellite (20,182 km, 55°, 30 Days)",
                 "LEO Sun-Synchronous Satellite (500 km, 97.4°, 1 Day)",
                 "GEO Geostationary Satellite (35,786 km, 0.05°, 3 Days)",
@@ -787,7 +1499,7 @@ def render_orbit_determination_section() -> None:
         df_gt: pd.DataFrame | None = st.session_state.get("latest_ground_track_df")
         if df_gt is None or df_gt.empty:
             st.info(
-                "Run any orbit in Tab 1 or the sidebar first to populate the ground-track table."
+                "Run any orbit in Tab 1, Tab 2, or the sidebar first to populate the table."
             )
         else:
             m1, m2, m3, m4 = st.columns(4)
@@ -834,7 +1546,7 @@ def render_orbit_determination_section() -> None:
 
 
 def _render_od_tab_content() -> None:
-    """Render Batch Least-Squares Orbit Determination workbench inside Tab 3."""
+    """Render Batch Least-Squares Orbit Determination workbench inside Tab 4."""
     st.subheader("Orbit Determination (Orekit Batch Least-Squares)")
     st.caption(
         "Fit a 6-DOF perturbed numerical trajectory (20x20 gravity + drag + SRP + Sun/Moon) "
@@ -1158,7 +1870,7 @@ def _propagate_dsst_with_reentry_bisection(
 
 
 def _render_one_year_decay_tab_content() -> None:
-    """Render 1-Year Orbital Decay & Lifetime Forecast workbench inside Tab 4."""
+    """Render 1-Year Orbital Decay & Lifetime Forecast workbench inside Tab 5."""
     st.subheader("1-Year Orbital Decay & Lifetime Forecast (Orekit DSST + NRLMSISE-00)")
     st.caption(
         "Propagate a 365.25-day trajectory using Draper Semianalytical Satellite Theory (DSST) "
@@ -1389,4 +2101,4 @@ def _render_one_year_decay_tab_content() -> None:
 
 
 def render_one_year_decay_section() -> None:
-    """Backward-compatible entry point (now rendered inside Tab 4 of the unified suite)."""
+    """Backward-compatible entry point (now rendered inside Tab 5 of the unified suite)."""
