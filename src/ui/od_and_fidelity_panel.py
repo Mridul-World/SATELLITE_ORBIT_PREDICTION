@@ -95,9 +95,10 @@ def _render_sidebar_live_orekit_fetcher() -> None:
                         if p_key in live_dict:
                             for wk in w_keys:
                                 st.session_state[wk] = live_dict[p_key]
-                    st.session_state["sidebar_input_source_mode"] = (
-                        "Manual Cartesian State"
-                    )
+                    src_w_keys = key_map.get("_input_source_widget_key", [])
+                    manual_vals = key_map.get("_manual_option_value", [])
+                    if src_w_keys and manual_vals:
+                        st.session_state[src_w_keys[0]] = manual_vals[0]
                     st.session_state["live_fetched_bundle"] = {
                         **bundle,
                         "space_weather": sw,
@@ -2182,3 +2183,498 @@ def _render_one_year_decay_tab_content() -> None:
 
 def render_one_year_decay_section() -> None:
     """Backward-compatible entry point (now rendered inside Tab 5 of the unified suite)."""
+
+
+OPERATOR_EXTRA_MODES: tuple[str, ...] = (
+    "Keplerian Elements (6-DOF)",
+    "Equinoctial Elements (GEO/MEO)",
+    "Geodetic / Launch Injection (SECO)",
+    "CCSDS OMM / OEM Ephemeris",
+)
+
+
+def _keplerian_6dof_to_gcrf(
+    a_km: float,
+    ecc: float,
+    inc_deg: float,
+    raan_deg: float,
+    argp_deg: float,
+    true_anom_deg: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert classical 6-element Keplerian parameters to GCRF position (m) and velocity (m/s)."""
+    a_m = max(a_km, 6400.0) * 1000.0
+    e_clamped = min(max(ecc, 0.0), 0.99)
+    p_m = a_m * (1.0 - e_clamped * e_clamped)
+    nu = math.radians(true_anom_deg)
+    r_mag = p_m / (1.0 + e_clamped * math.cos(nu))
+    r_pqw = np.array([r_mag * math.cos(nu), r_mag * math.sin(nu), 0.0], dtype=float)
+    v_scale = math.sqrt(MU_EARTH / p_m)
+    v_pqw = np.array(
+        [-v_scale * math.sin(nu), v_scale * (e_clamped + math.cos(nu)), 0.0],
+        dtype=float,
+    )
+
+    raan, inc, argp = (
+        math.radians(raan_deg),
+        math.radians(inc_deg),
+        math.radians(argp_deg),
+    )
+    c_o, s_o = math.cos(raan), math.sin(raan)
+    c_i, s_i = math.cos(inc), math.sin(inc)
+    c_w, s_w = math.cos(argp), math.sin(argp)
+    rot = np.array(
+        [
+            [c_o * c_w - s_o * s_w * c_i, -c_o * s_w - s_o * c_w * c_i, s_o * s_i],
+            [s_o * c_w + c_o * s_w * c_i, -s_o * s_w + c_o * c_w * c_i, -c_o * s_i],
+            [s_w * s_i, c_w * s_i, c_i],
+        ],
+        dtype=float,
+    )
+    return rot @ r_pqw, rot @ v_pqw
+
+
+def _equinoctial_to_gcrf(
+    a_km: float,
+    h_eq: float,
+    k_eq: float,
+    p_eq: float,
+    q_eq: float,
+    true_lon_deg: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert non-singular Broucke-Cefola Equinoctial elements to GCRF state vectors."""
+    a_m = max(a_km, 6400.0) * 1000.0
+    ecc_sq = min(h_eq * h_eq + k_eq * k_eq, 0.98)
+    p_m = a_m * (1.0 - ecc_sq)
+    l_rad = math.radians(true_lon_deg)
+    cos_l, sin_l = math.cos(l_rad), math.sin(l_rad)
+
+    w_val = max(1.0 + k_eq * cos_l + h_eq * sin_l, 1e-6)
+    r_mag = p_m / w_val
+    alpha_sq = p_eq * p_eq - q_eq * q_eq
+    s_sq = 1.0 + p_eq * p_eq + q_eq * q_eq
+
+    x_orb = r_mag * cos_l
+    y_orb = r_mag * sin_l
+    vx_orb = -math.sqrt(MU_EARTH / p_m) * (sin_l + h_eq)
+    vy_orb = math.sqrt(MU_EARTH / p_m) * (cos_l + k_eq)
+
+    f_vec = (
+        np.array([1.0 - alpha_sq, 2.0 * p_eq * q_eq, -2.0 * p_eq], dtype=float) / s_sq
+    )
+    g_vec = (
+        np.array([2.0 * p_eq * q_eq, 1.0 + alpha_sq, 2.0 * q_eq], dtype=float) / s_sq
+    )
+    return x_orb * f_vec + y_orb * g_vec, vx_orb * f_vec + vy_orb * g_vec
+
+
+def _geodetic_launch_to_gcrf(
+    lat_deg: float,
+    lon_deg: float,
+    alt_km: float,
+    speed_m_s: float,
+    azimuth_deg: float,
+    fpa_deg: float,
+    epoch_utc: str,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Convert launch/SECO Geodetic (lat, lon, alt) + speed, azimuth, FPA to GCRF state vectors."""
+    try:
+        dt = datetime.fromisoformat(epoch_utc.replace("Z", "+00:00")).astimezone(
+            timezone.utc
+        )
+    except ValueError:
+        dt = datetime(2026, 12, 16, 0, 0, 0, tzinfo=timezone.utc)
+    yr, mo, dy = dt.year, dt.month, dt.day
+    hr = dt.hour + dt.minute / 60.0 + (dt.second + dt.microsecond / 1e6) / 3600.0
+    if mo <= 2:
+        yr -= 1
+        mo += 12
+    a_val = yr // 100
+    b_val = 2 - a_val + (a_val // 4)
+    jd = (
+        int(365.25 * (yr + 4716))
+        + int(30.6001 * (mo + 1))
+        + dy
+        + hr / 24.0
+        + b_val
+        - 1524.5
+    )
+    t_ut1 = jd - 2451545.0
+    era = (2.0 * math.pi * (0.7790572732640 + 1.00273781191135448 * t_ut1)) % (
+        2.0 * math.pi
+    )
+
+    lat = math.radians(lat_deg)
+    lon_eci = math.radians(lon_deg) + era
+    f = 1.0 / 298.257223563
+    e2 = f * (2.0 - f)
+    n_val = RE_WGS84 / math.sqrt(1.0 - e2 * (math.sin(lat) ** 2))
+    alt_m = alt_km * 1000.0
+
+    r_xy = (n_val + alt_m) * math.cos(lat)
+    r_z = (n_val * (1.0 - e2) + alt_m) * math.sin(lat)
+    r_gcrf = np.array(
+        [r_xy * math.cos(lon_eci), r_xy * math.sin(lon_eci), r_z], dtype=float
+    )
+
+    east = np.array([-math.sin(lon_eci), math.cos(lon_eci), 0.0], dtype=float)
+    north = np.array(
+        [
+            -math.sin(lat) * math.cos(lon_eci),
+            -math.sin(lat) * math.sin(lon_eci),
+            math.cos(lat),
+        ],
+        dtype=float,
+    )
+    up = np.array(
+        [
+            math.cos(lat) * math.cos(lon_eci),
+            math.cos(lat) * math.sin(lon_eci),
+            math.sin(lat),
+        ],
+        dtype=float,
+    )
+    az = math.radians(azimuth_deg)
+    gamma = math.radians(fpa_deg)
+    v_h = speed_m_s * math.cos(gamma)
+    v_v = speed_m_s * math.sin(gamma)
+    v_gcrf = v_h * math.sin(az) * east + v_h * math.cos(az) * north + v_v * up
+    return r_gcrf, v_gcrf
+
+
+def render_sidebar_operator_input_block(
+    mode_label: str,
+) -> tuple[str, str, str, float, float, float, float, float, float]:
+    """Render sidebar inputs for Keplerian, Equinoctial, Geodetic/SECO, or CCSDS OMM/OEM modes."""
+    live_defaults = st.session_state.get("orekit_live_params", {})
+    default_name = str(live_defaults.get("name", "SAT-OPS-01"))
+    default_epoch = str(live_defaults.get("epoch", "2026-12-16T00:00:00Z"))
+
+    if mode_label == "CCSDS OMM / OEM Ephemeris":
+        wire_fmt = st.selectbox(
+            "Operator Message Format",
+            ["CCSDS OMM JSON", "CCSDS OMM XML", "CCSDS OEM Ephemeris"],
+            key="sb_op_wire_fmt",
+        )
+        samples = {
+            "CCSDS OMM JSON": json.dumps(
+                {
+                    "OBJECT_NAME": "CARTOSAT-3",
+                    "NORAD_CAT_ID": 44804,
+                    "EPOCH": "2026-12-16T06:00:00.000Z",
+                    "MEAN_MOTION": 15.192415,
+                    "ECCENTRICITY": 0.00112,
+                    "INCLINATION": 97.5012,
+                    "RA_OF_ASC_NODE": 58.24,
+                    "ARG_OF_PERICENTER": 112.40,
+                    "MEAN_ANOMALY": 247.80,
+                },
+                indent=2,
+            ),
+            "CCSDS OMM XML": (
+                '<?xml version="1.0" encoding="UTF-8"?>\n'
+                '<omm id="CCSDS_OMM_VERS" version="2.0">\n'
+                "  <body><segment>\n"
+                "    <metadata><OBJECT_NAME>SENTINEL-6A</OBJECT_NAME></metadata>\n"
+                "    <data><meanElements>\n"
+                "      <EPOCH>2026-12-16T04:12:00.000Z</EPOCH>\n"
+                "      <MEAN_MOTION>12.809321</MEAN_MOTION>\n"
+                "      <ECCENTRICITY>0.000185</ECCENTRICITY>\n"
+                "      <INCLINATION>66.0412</INCLINATION>\n"
+                "      <RA_OF_ASC_NODE>210.45</RA_OF_ASC_NODE>\n"
+                "      <ARG_OF_PERICENTER>92.10</ARG_OF_PERICENTER>\n"
+                "      <MEAN_ANOMALY>180.25</MEAN_ANOMALY>\n"
+                "    </meanElements></data>\n"
+                "  </segment></body>\n"
+                "</omm>"
+            ),
+            "CCSDS OEM Ephemeris": (
+                "CCSDS_OEM_VERS = 2.0\n"
+                "OBJECT_NAME = AGNIKUL-STAGE2-OPS\n"
+                "REF_FRAME = GCRF\n"
+                "2026-12-16T00:00:00.000 6828.137000 0.000000 0.000000 "
+                "0.000000 4.745210 5.987340\n"
+            ),
+        }
+        raw_msg = st.text_area(
+            "Paste Operator OMM / OEM Payload",
+            value=samples[wire_fmt],
+            height=150,
+            key="sb_op_wire_payload",
+        )
+        try:
+            bundle = _parse_custom_multiformat_text(raw_msg, wire_fmt)
+            sat_in: SatelliteInput = bundle["satellite_input"]
+            st.caption(
+                f"Parsed {sat_in.satellite_name} ({sat_in.coordinate_frame}) | "
+                f"Alt {bundle['mean_alt_km']:,.1f} km | Speed {bundle['speed_km_s']:.3f} km/s"
+            )
+            return (
+                sat_in.satellite_name,
+                sat_in.epoch,
+                sat_in.coordinate_frame,
+                float(sat_in.position_m.x),
+                float(sat_in.position_m.y),
+                float(sat_in.position_m.z),
+                float(sat_in.velocity_m_s.x),
+                float(sat_in.velocity_m_s.y),
+                float(sat_in.velocity_m_s.z),
+            )
+        except (ValueError, KeyError, json.JSONDecodeError, ET.ParseError) as exc:
+            st.error(f"OMM/OEM parse error: {exc}")
+            return (
+                default_name,
+                default_epoch,
+                "GCRF",
+                6878137.0,
+                0.0,
+                0.0,
+                0.0,
+                -980.47,
+                7549.20,
+            )
+
+    sat_name = st.text_input("Satellite Name", value=default_name, key="sb_op_sat_name")
+    epoch_str = st.text_input("Epoch (UTC)", value=default_epoch, key="sb_op_epoch")
+
+    if mode_label == "Keplerian Elements (6-DOF)":
+        k1, k2 = st.columns(2)
+        a_km = float(
+            k1.number_input(
+                "Semi-Major Axis a (km)",
+                min_value=6450.0,
+                max_value=200000.0,
+                value=6878.137,
+                step=10.0,
+                format="%.3f",
+                key="sb_kep_a",
+            )
+        )
+        ecc = float(
+            k2.number_input(
+                "Eccentricity e",
+                min_value=0.0,
+                max_value=0.98,
+                value=0.0010,
+                step=0.0005,
+                format="%.6f",
+                key="sb_kep_e",
+            )
+        )
+        k3, k4 = st.columns(2)
+        inc_deg = float(
+            k3.number_input(
+                "Inclination i (°)",
+                min_value=0.0,
+                max_value=180.0,
+                value=97.40,
+                step=0.1,
+                format="%.4f",
+                key="sb_kep_i",
+            )
+        )
+        raan_deg = float(
+            k4.number_input(
+                "RAAN Ω (°)",
+                min_value=0.0,
+                max_value=360.0,
+                value=58.24,
+                step=0.5,
+                format="%.4f",
+                key="sb_kep_raan",
+            )
+        )
+        k5, k6 = st.columns(2)
+        argp_deg = float(
+            k5.number_input(
+                "Arg of Perigee ω (°)",
+                min_value=0.0,
+                max_value=360.0,
+                value=112.40,
+                step=0.5,
+                format="%.4f",
+                key="sb_kep_argp",
+            )
+        )
+        nu_deg = float(
+            k6.number_input(
+                "True Anomaly ν (°)",
+                min_value=0.0,
+                max_value=360.0,
+                value=0.00,
+                step=1.0,
+                format="%.4f",
+                key="sb_kep_nu",
+            )
+        )
+        r_vec, v_vec = _keplerian_6dof_to_gcrf(
+            a_km, ecc, inc_deg, raan_deg, argp_deg, nu_deg
+        )
+        hp_km = a_km * (1.0 - ecc) - RE_WGS84 / 1000.0
+        ha_km = a_km * (1.0 + ecc) - RE_WGS84 / 1000.0
+        period_min = 2.0 * math.pi * math.sqrt(((a_km * 1000.0) ** 3) / MU_EARTH) / 60.0
+        st.caption(
+            f"Perigee {hp_km:,.1f} km × Apogee {ha_km:,.1f} km | Period {period_min:.2f} min | "
+            f"GCRF r=[{r_vec[0] / 1e3:,.1f}, {r_vec[1] / 1e3:,.1f}, {r_vec[2] / 1e3:,.1f}] km"
+        )
+    elif mode_label == "Equinoctial Elements (GEO/MEO)":
+        e1, e2 = st.columns(2)
+        a_km = float(
+            e1.number_input(
+                "Semi-Major Axis a (km)",
+                min_value=6450.0,
+                max_value=200000.0,
+                value=42164.140,
+                step=10.0,
+                format="%.3f",
+                key="sb_eq_a",
+            )
+        )
+        true_lon = float(
+            e2.number_input(
+                "True Longitude L (°)",
+                min_value=0.0,
+                max_value=360.0,
+                value=80.270,
+                step=0.5,
+                format="%.4f",
+                key="sb_eq_l",
+            )
+        )
+        e3, e4 = st.columns(2)
+        h_eq = float(
+            e3.number_input(
+                "h = e·sin(ω+Ω)",
+                min_value=-0.9,
+                max_value=0.9,
+                value=0.0001,
+                step=0.0001,
+                format="%.6f",
+                key="sb_eq_h",
+            )
+        )
+        k_eq = float(
+            e4.number_input(
+                "k = e·cos(ω+Ω)",
+                min_value=-0.9,
+                max_value=0.9,
+                value=0.0001,
+                step=0.0001,
+                format="%.6f",
+                key="sb_eq_k",
+            )
+        )
+        e5, e6 = st.columns(2)
+        p_eq = float(
+            e5.number_input(
+                "p = tan(i/2)·sin(Ω)",
+                min_value=-5.0,
+                max_value=5.0,
+                value=0.0004,
+                step=0.0001,
+                format="%.6f",
+                key="sb_eq_p",
+            )
+        )
+        q_eq = float(
+            e6.number_input(
+                "q = tan(i/2)·cos(Ω)",
+                min_value=-5.0,
+                max_value=5.0,
+                value=0.0004,
+                step=0.0001,
+                format="%.6f",
+                key="sb_eq_q",
+            )
+        )
+        r_vec, v_vec = _equinoctial_to_gcrf(a_km, h_eq, k_eq, p_eq, q_eq, true_lon)
+        st.caption(
+            f"Equinoctial -> GCRF r=[{r_vec[0] / 1e3:,.1f}, {r_vec[1] / 1e3:,.1f}, {r_vec[2] / 1e3:,.1f}] km"
+        )
+    else:
+        g1, g2 = st.columns(2)
+        lat_deg = float(
+            g1.number_input(
+                "Geodetic Lat (°)",
+                min_value=-90.0,
+                max_value=90.0,
+                value=13.720,
+                step=0.1,
+                format="%.4f",
+                key="sb_geo_lat",
+            )
+        )
+        lon_deg = float(
+            g2.number_input(
+                "Geodetic Lon (°)",
+                min_value=-180.0,
+                max_value=180.0,
+                value=80.230,
+                step=0.1,
+                format="%.4f",
+                key="sb_geo_lon",
+            )
+        )
+        g3, g4 = st.columns(2)
+        alt_km = float(
+            g3.number_input(
+                "Injection Alt (km)",
+                min_value=100.0,
+                max_value=100000.0,
+                value=500.0,
+                step=10.0,
+                format="%.2f",
+                key="sb_geo_alt",
+            )
+        )
+        speed_ms = float(
+            g4.number_input(
+                "Inertial Speed (m/s)",
+                min_value=1000.0,
+                max_value=15000.0,
+                value=7612.61,
+                step=10.0,
+                format="%.2f",
+                key="sb_geo_spd",
+            )
+        )
+        g5, g6 = st.columns(2)
+        az_deg = float(
+            g5.number_input(
+                "Launch Azimuth (°)",
+                min_value=0.0,
+                max_value=360.0,
+                value=140.0,
+                step=1.0,
+                format="%.2f",
+                key="sb_geo_az",
+            )
+        )
+        fpa_deg = float(
+            g6.number_input(
+                "Flight-Path Angle γ (°)",
+                min_value=-45.0,
+                max_value=45.0,
+                value=0.0,
+                step=0.1,
+                format="%.2f",
+                key="sb_geo_fpa",
+            )
+        )
+        r_vec, v_vec = _geodetic_launch_to_gcrf(
+            lat_deg, lon_deg, alt_km, speed_ms, az_deg, fpa_deg, epoch_str
+        )
+        st.caption(
+            f"SECO Injection -> GCRF r=[{r_vec[0] / 1e3:,.1f}, {r_vec[1] / 1e3:,.1f}, {r_vec[2] / 1e3:,.1f}] km"
+        )
+
+    return (
+        sat_name,
+        epoch_str,
+        "GCRF",
+        float(r_vec[0]),
+        float(r_vec[1]),
+        float(r_vec[2]),
+        float(v_vec[0]),
+        float(v_vec[1]),
+        float(v_vec[2]),
+    )

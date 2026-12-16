@@ -10,6 +10,13 @@ from src.ui.od_and_fidelity_panel import (
     render_sidebar_operator_input_block,
 )
 
+st.session_state.setdefault(
+    "orekit_widget_key_map",
+    {
+        "_input_source_widget_key": ["sidebar_input_source_mode"],
+        "_manual_option_value": ["Manual Cartesian State"],
+    },
+)
 apply_high_accuracy_hook()
 import math
 import tempfile
@@ -1277,59 +1284,76 @@ with st.sidebar:
 
         ALL_FRAMES = ["GCRF", "EME2000", "ITRF", "TEME", "TOD", "MOD"]
 
-        if input_mode == "Manual Cartesian State":
-            sat_name = st.text_input(
-                "Satellite Name",
-                value=st.session_state.get("orekit_live_params", {}).get(
-                    "name", "SENTINEL-LEO"
-                ),
-            )
-            c1, c2 = st.columns([1.8, 1.2])
-            epoch_str = c1.text_input(
-                "Epoch (UTC)",
-                value=st.session_state.get("orekit_live_params", {}).get(
-                    "epoch", "2026-12-15T00:00:00Z"
-                ),
-            )
-            input_frame = c2.selectbox("Input Frame", ALL_FRAMES)
-            p1, p2, p3 = st.columns(3)
-            pos_x = p1.number_input(
-                "X (m)",
-                value=st.session_state.get("orekit_live_params", {}).get(
-                    "x_m", 6_978_137.0
-                ),
-                format="%.2f",
-            )
-            pos_y = p2.number_input(
-                "Y (m)",
-                value=st.session_state.get("orekit_live_params", {}).get("y_m", 0.0),
-                format="%.2f",
-            )
-            pos_z = p3.number_input(
-                "Z (m)",
-                value=st.session_state.get("orekit_live_params", {}).get("z_m", 0.0),
-                format="%.2f",
-            )
-            v1, v2, v3 = st.columns(3)
-            vel_x = v1.number_input(
-                "VX (m/s)",
-                value=st.session_state.get("orekit_live_params", {}).get("vx", 0.0),
-                format="%.3f",
-            )
-            vel_y = v2.number_input(
-                "VY (m/s)",
-                value=st.session_state.get("orekit_live_params", {}).get(
-                    "vy", -1_028.15
-                ),
-                format="%.3f",
-            )
-            vel_z = v3.number_input(
-                "VZ (m/s)",
-                value=st.session_state.get("orekit_live_params", {}).get(
-                    "vz", 7_488.35
-                ),
-                format="%.3f",
-            )
+        if input_mode in ("Manual Cartesian State", *OPERATOR_EXTRA_MODES):
+            if input_mode == "Manual Cartesian State":
+                sat_name = st.text_input(
+                    "Satellite Name",
+                    value=st.session_state.get("orekit_live_params", {}).get(
+                        "name", "SENTINEL-LEO"
+                    ),
+                )
+                c1, c2 = st.columns([1.8, 1.2])
+                epoch_str = c1.text_input(
+                    "Epoch (UTC)",
+                    value=st.session_state.get("orekit_live_params", {}).get(
+                        "epoch", "2026-12-15T00:00:00Z"
+                    ),
+                )
+                input_frame = c2.selectbox("Input Frame", ALL_FRAMES)
+                p1, p2, p3 = st.columns(3)
+                pos_x = p1.number_input(
+                    "X (m)",
+                    value=st.session_state.get("orekit_live_params", {}).get(
+                        "x_m", 6_978_137.0
+                    ),
+                    format="%.2f",
+                )
+                pos_y = p2.number_input(
+                    "Y (m)",
+                    value=st.session_state.get("orekit_live_params", {}).get(
+                        "y_m", 0.0
+                    ),
+                    format="%.2f",
+                )
+                pos_z = p3.number_input(
+                    "Z (m)",
+                    value=st.session_state.get("orekit_live_params", {}).get(
+                        "z_m", 0.0
+                    ),
+                    format="%.2f",
+                )
+                v1, v2, v3 = st.columns(3)
+                vel_x = v1.number_input(
+                    "VX (m/s)",
+                    value=st.session_state.get("orekit_live_params", {}).get("vx", 0.0),
+                    format="%.3f",
+                )
+                vel_y = v2.number_input(
+                    "VY (m/s)",
+                    value=st.session_state.get("orekit_live_params", {}).get(
+                        "vy", -1_028.15
+                    ),
+                    format="%.3f",
+                )
+                vel_z = v3.number_input(
+                    "VZ (m/s)",
+                    value=st.session_state.get("orekit_live_params", {}).get(
+                        "vz", 7_488.35
+                    ),
+                    format="%.3f",
+                )
+            else:
+                (
+                    sat_name,
+                    epoch_str,
+                    input_frame,
+                    pos_x,
+                    pos_y,
+                    pos_z,
+                    vel_x,
+                    vel_y,
+                    vel_z,
+                ) = render_sidebar_operator_input_block(input_mode)
 
         elif input_mode == "Manual Keplerian Elements":
             default_k_name = preset_data["name"] if preset_data else "KEPLER-SAT"
