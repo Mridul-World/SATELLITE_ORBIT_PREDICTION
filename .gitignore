@@ -1,7 +1,14 @@
 .venv/
+venv/
 __pycache__/
 *.py[cod]
 .pytest_cache/
 .ruff_cache/
-.streamlit/secrets.toml
+.coverage
+*.zip
+archive/
+output/*
+logs/*
+data/uploads/*
 .env
+.DS_Store

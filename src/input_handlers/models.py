@@ -1,3 +1,7 @@
+"""Pydantic data models for orbital inputs, ephemerides, maneuvers, and covariance."""
+
+from __future__ import annotations
+
 from typing import Any
 
 from pydantic import BaseModel, Field
@@ -44,6 +48,9 @@ class EphemerisState(BaseModel):
     epoch: str
     position_m: Vector3D
     velocity_m_s: Vector3D
+    mass_kg: float | None = None
+    pos_sigma_m: Vector3D | None = None
+    vel_sigma_m_s: Vector3D | None = None
 
 
 class EphemerisSegment(BaseModel):
