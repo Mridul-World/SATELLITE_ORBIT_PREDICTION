@@ -30,7 +30,7 @@ ISS_TLE_L2 = "2 25544  51.6416 247.4627 0006703 130.5360 325.0288 15.49815350482
 
 def _build_high_fidelity_config() -> Any:
     """Instantiate OrekitPropagatorConfig with full perturbation suite enabled."""
-    cfg_cls = getattr(num_mod, "OrekitPropagatorConfig")
+    cfg_cls = num_mod.OrekitPropagatorConfig
     if dataclasses.is_dataclass(cfg_cls):
         field_names = {f.name for f in dataclasses.fields(cfg_cls)}
     elif hasattr(cfg_cls, "model_fields"):
