@@ -17,7 +17,7 @@ COPY src ./src
 COPY data ./data
 
 RUN python -c "from src.propagation.orekit_runtime import ensure_orekit_data; ensure_orekit_data()"
-RUN mkdir -p /app/output /app/logs /app/data/uploads && chmod +x /app/run_app.sh
+RUN mkdir -p /app/output /app/logs /app/data/uploads && chmod +x /app/run_app.sh && chmod -R a+rwX /app
 
 EXPOSE 8502
 HEALTHCHECK --interval=30s --timeout=10s --start-period=25s --retries=3     CMD curl --fail http://localhost:8502/_stcore/health || exit 1

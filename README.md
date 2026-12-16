@@ -1,3 +1,13 @@
+---
+title: Satellite Propagation Console
+emoji: 🛰️
+colorFrom: blue
+colorTo: indigo
+sdk: docker
+app_port: 8502
+pinned: false
+---
+
 # Satellite Orbit Prediction & Mission Analysis Console
 
 An end-to-end orbital mechanics, trajectory propagation, and mission analysis platform built with **Python**, **Orekit**, **Streamlit**, **Three.js (WebGL)**, and **Plotly**.
