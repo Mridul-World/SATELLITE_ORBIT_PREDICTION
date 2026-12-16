@@ -1918,6 +1918,14 @@ components.html(
     scrolling=False,
 )
 _render_ground_track_and_pass_predictor()
+from src.orbit.mission_v2 import render_v2_mission_analysis_suite
+
+render_v2_mission_analysis_suite(
+    tracks=_extract_ephemeris_tracks_from_state(),
+    chosen_track=st.session_state.get("_epoch_hdr_track"),
+    chk_date=st.session_state.get("_epoch_hdr_date"),
+    chk_time=st.session_state.get("_epoch_hdr_time"),
+)
 
 if mission_objects:
     latest = mission_objects[-1]
