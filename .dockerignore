@@ -1,0 +1,16 @@
+.venv/
+venv/
+.git/
+.github/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.coverage
+*.zip
+archive/
+logs/*
+output/*
+data/uploads/*
+.env
+.DS_Store

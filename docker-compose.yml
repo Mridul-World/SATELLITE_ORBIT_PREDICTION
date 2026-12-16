@@ -1,0 +1,12 @@
+services:
+  orbit-console:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: satellite-orbit-prediction:latest
+    container_name: satellite-orbit-console
+    ports:
+      - "8502:8502"
+    volumes:
+      - ./output:/app/output
+    restart: unless-stopped
