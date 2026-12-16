@@ -1,0 +1,77 @@
+
+# Orbit mechanics and scientific computing
+orekit-jpype
+numpy<2.3
+scipy<1.16
+astropy<8
+sympy
+sgp4
+skyfield
+
+# Data processing
+pandas<3
+polars
+pyarrow
+xarray
+netCDF4
+h5py
+
+# Dashboard and visualization
+streamlit==1.51.0
+plotly
+matplotlib
+
+# File handling
+openpyxl
+xlrd
+xlsxwriter
+python-docx
+python-pptx
+odfpy
+PyMuPDF
+pypdf
+pdfplumber
+
+# XML, JSON, HTML, and configuration
+lxml
+beautifulsoup4
+PyYAML
+xmltodict
+
+# Images and OCR
+Pillow
+opencv-python-headless
+pytesseract
+python-magic
+
+# Validation, dates, and databases
+pydantic
+python-dateutil
+pytz
+SQLAlchemy
+
+# APIs and caching
+requests
+httpx
+requests-cache
+
+# Reports and backend
+reportlab
+fastapi
+uvicorn
+
+# Testing and code quality
+pytest
+pytest-cov
+ruff
+black
+mypy
+
+# Development tools
+jupyterlab
+ipykernel
+ipywidgets
+python-dotenv
+tqdm
+
+
