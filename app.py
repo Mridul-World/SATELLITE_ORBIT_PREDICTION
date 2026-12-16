@@ -2,6 +2,12 @@
 
 from __future__ import annotations
 
+from src.ui.od_and_fidelity_panel import (
+    apply_high_accuracy_hook,
+    render_orbit_determination_section,
+)
+
+apply_high_accuracy_hook()
 import math
 import tempfile
 import traceback
@@ -2071,3 +2077,5 @@ if mission_objects:
             mime="text/plain",
             width="stretch",
         )
+
+render_orbit_determination_section()
