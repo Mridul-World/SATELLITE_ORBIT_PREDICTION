@@ -10,13 +10,6 @@ from src.ui.od_and_fidelity_panel import (
     render_sidebar_operator_input_block,
 )
 
-st.session_state.setdefault(
-    "orekit_widget_key_map",
-    {
-        "_input_source_widget_key": ["sidebar_input_source_mode"],
-        "_manual_option_value": ["Manual Cartesian State"],
-    },
-)
 apply_high_accuracy_hook()
 import math
 import tempfile
