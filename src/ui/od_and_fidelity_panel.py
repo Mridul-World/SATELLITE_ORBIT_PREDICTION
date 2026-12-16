@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
 import json
 import math
 import re
-from typing import Any
 import urllib.error
 import urllib.request
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from typing import Any
 
 import numpy as np
 import pandas as pd
@@ -43,6 +43,81 @@ LIVE_SATELLITE_CATALOG: dict[str, int] = {
 }
 
 
+def _render_sidebar_live_orekit_fetcher() -> None:
+    """Render live satellite + NOAA space-weather fetch right inside the sidebar for Orekit."""
+    with st.sidebar:
+        st.divider()
+        st.subheader("Live Fetch for Orekit (State + Weather)")
+        sat_label = st.selectbox(
+            "Live Satellite (OMM -> GCRF)",
+            list(LIVE_SATELLITE_CATALOG.keys()),
+            key="sb_live_orekit_sat",
+        )
+        cat_id = LIVE_SATELLITE_CATALOG[sat_label]
+        if cat_id == 0:
+            cat_id = int(
+                st.number_input(
+                    "NORAD Catalog ID",
+                    min_value=1,
+                    max_value=999999999,
+                    value=25544,
+                    step=1,
+                    key="sb_live_orekit_norad",
+                )
+            )
+        if st.button(
+            "🌐 Fetch Live Orekit Params", type="primary", use_container_width=True
+        ):
+            with st.spinner(f"Fetching live OMM & NOAA space weather for {cat_id}..."):
+                try:
+                    bundle = _fetch_live_celestrak_bundle(cat_id, "CCSDS OMM JSON")
+                    sw = _fetch_live_noaa_space_weather()
+                    sat_in: SatelliteInput = bundle["satellite_input"]
+                    live_dict = {
+                        "name": sat_in.satellite_name,
+                        "epoch": sat_in.epoch,
+                        "frame": "GCRF",
+                        "x_m": round(float(sat_in.position_m.x), 2),
+                        "y_m": round(float(sat_in.position_m.y), 2),
+                        "z_m": round(float(sat_in.position_m.z), 2),
+                        "vx": round(float(sat_in.velocity_m_s.x), 3),
+                        "vy": round(float(sat_in.velocity_m_s.y), 3),
+                        "vz": round(float(sat_in.velocity_m_s.z), 3),
+                        "f107": float(sw["f107"]),
+                        "ap": float(sw["ap"]),
+                        "kp": float(sw["kp"]),
+                    }
+                    st.session_state["orekit_live_params"] = live_dict
+                    key_map: dict[str, list[str]] = st.session_state.get(
+                        "orekit_widget_key_map", {}
+                    )
+                    for p_key, w_keys in key_map.items():
+                        if p_key in live_dict:
+                            for wk in w_keys:
+                                st.session_state[wk] = live_dict[p_key]
+                    st.session_state["live_fetched_bundle"] = {
+                        **bundle,
+                        "space_weather": sw,
+                    }
+                    st.rerun()
+                except (
+                    urllib.error.URLError,
+                    TimeoutError,
+                    ValueError,
+                    KeyError,
+                    json.JSONDecodeError,
+                    OSError,
+                ) as exc:
+                    st.error(f"Live fetch failed: {exc}")
+
+        cur_live = st.session_state.get("orekit_live_params")
+        if cur_live:
+            st.caption(
+                f"Loaded: {cur_live['name']} | {cur_live['epoch']} | "
+                f"F10.7={cur_live['f107']} sfu, Ap={cur_live['ap']}"
+            )
+
+
 def apply_high_accuracy_hook() -> None:
     """Enable sidebar fidelity toggle and upgrade OrekitPropagatorConfig when active."""
     with st.sidebar:
@@ -62,6 +137,8 @@ def apply_high_accuracy_hook() -> None:
             st.caption(
                 "Active: 50x50 + NRLMSISE-00 + Tides + N-Body + Albedo (0.1 mm tol)"
             )
+
+    _render_sidebar_live_orekit_fetcher()
 
     if not getattr(num_mod.propagate_orekit_numerical, "_ultra_wrapped", False):
         orig_fn = num_mod.propagate_orekit_numerical
@@ -95,7 +172,7 @@ def _fetch_url_text(url: str, timeout_s: float = 10.0) -> str:
         url,
         headers={"User-Agent": "OrbitDynamicsConsole/2.0 (Astrodynamics Research)"},
     )
-    with urllib.request.urlopen(req, timeout=timeout_s) as resp:  # noqa: S310
+    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
         return resp.read().decode("utf-8", errors="replace")
 
 
