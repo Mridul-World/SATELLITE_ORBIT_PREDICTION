@@ -545,7 +545,7 @@ def render_v2_mission_analysis_suite(
             h_alt1 = hc1.number_input(
                 "Initial Alt (km)",
                 min_value=120.0,
-                max_value=50000.0,
+                max_value=100000.0,
                 value=round(cur_alt_km, 1),
                 step=10.0,
                 key="_v2_hoh_alt1",
@@ -553,7 +553,7 @@ def render_v2_mission_analysis_suite(
             h_alt2 = hc2.number_input(
                 "Target Alt (km)",
                 min_value=120.0,
-                max_value=50000.0,
+                max_value=100000.0,
                 value=800.0,
                 step=25.0,
                 key="_v2_hoh_alt2",
@@ -569,7 +569,7 @@ def render_v2_mission_analysis_suite(
             h_mass = hc4.number_input(
                 "Spacecraft Mass (kg)",
                 min_value=1.0,
-                max_value=50000.0,
+                max_value=100000.0,
                 value=500.0,
                 step=25.0,
                 key="_v2_hoh_mass",
