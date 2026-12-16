@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 from src.ui.od_and_fidelity_panel import (
+    OPERATOR_EXTRA_MODES,
     apply_high_accuracy_hook,
     render_one_year_decay_section,
     render_orbit_determination_section,
+    render_sidebar_operator_input_block,
 )
 
 apply_high_accuracy_hook()
@@ -1209,6 +1211,10 @@ with st.sidebar:
                 "Manual Keplerian Elements",
                 "Manual TLE Paste",
                 "Upload Any File (.opm/.oem/.sp3/.tle/.csv/.xlsx/.json/.xml/.txt)",
+                "Keplerian Elements (6-DOF)",
+                "Equinoctial Elements (GEO/MEO)",
+                "Geodetic / Launch Injection (SECO)",
+                "CCSDS OMM / OEM Ephemeris",
             ],
             index=2 if is_tle_engine else 0,
             label_visibility="collapsed",
