@@ -22,4 +22,4 @@ RUN mkdir -p /app/output /app/logs /app/data/uploads && chmod +x /app/run_app.sh
 EXPOSE 8502
 HEALTHCHECK --interval=30s --timeout=10s --start-period=25s --retries=3     CMD curl --fail http://localhost:8502/_stcore/health || exit 1
 
-CMD ["streamlit", "run", "app.py", "--server.port=8502", "--server.address=0.0.0.0", "--server.headless=true"]
+CMD ["sh", "-c", "streamlit run app.py --server.port=${PORT:-8502} --server.address=0.0.0.0 --server.headless=true"]
