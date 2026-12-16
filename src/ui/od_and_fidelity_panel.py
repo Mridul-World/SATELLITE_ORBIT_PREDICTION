@@ -1,4 +1,4 @@
-"""Streamlit UI Panel for 50x50 Ultra-High-Accuracy Mode & Batch-LS Orbit Determination."""
+"""Streamlit UI Panel for 50x50 Mode, Batch-LS Orbit Determination & 1-Year Decay Forecast."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from src.propagation import numerical_propagator as num_mod
 
 MU_EARTH = 3.986004418e14
 RE_WGS84 = 6378137.0
+YEAR_SECONDS = 365.25 * 86400.0
 
 
 def apply_high_accuracy_hook() -> None:
@@ -316,4 +317,302 @@ def render_orbit_determination_section() -> None:
         else:
             st.info(
                 "Select a tracking scenario on the left and click **Run Batch Least-Squares OD**."
+            )
+
+
+def _extract_mean_alt_and_raan(
+    states: list[Any], step_hours: float
+) -> tuple[np.ndarray, np.ndarray, float]:
+    """Compute elapsed days, mean semi-major axis altitude (km), and total RAAN drift (deg)."""
+    mean_alts: list[float] = []
+    raans: list[float] = []
+    for st in states:
+        r = np.array([st.position_m.x, st.position_m.y, st.position_m.z], dtype=float)
+        v = np.array(
+            [st.velocity_m_s.x, st.velocity_m_s.y, st.velocity_m_s.z], dtype=float
+        )
+        r_norm = float(np.linalg.norm(r))
+        v_sq = float(np.dot(v, v))
+        a_m = 1.0 / ((2.0 / r_norm) - (v_sq / MU_EARTH))
+        mean_alts.append((a_m - RE_WGS84) / 1000.0)
+        h = np.cross(r, v)
+        raans.append(math.degrees(math.atan2(h[0], -h[1])))
+
+    days = np.arange(len(states), dtype=float) * (step_hours / 24.0)
+    raan_unwrapped = np.unwrap(np.radians(raans)) * (180.0 / math.pi)
+    total_draan = (
+        float(raan_unwrapped[-1] - raan_unwrapped[0])
+        if len(raan_unwrapped) > 1
+        else 0.0
+    )
+    return days, np.array(mean_alts, dtype=float), total_draan
+
+
+def _propagate_dsst_with_reentry_bisection(
+    sat: SatelliteInput, cfg: Any, step_s: float
+) -> tuple[list[Any], float | None]:
+    """Run 1-year DSST propagation; if atmospheric re-entry occurs, bisect survival day."""
+    from org.orekit.errors import OrekitException
+
+    try:
+        ephem = num_mod.propagate_orekit_dsst(
+            sat, duration_s=YEAR_SECONDS, step_s=step_s, config=cfg
+        )
+        return ephem.segments[0].states, None
+    except (OrekitException, RuntimeError, ValueError) as exc:
+        msg = str(exc).lower()
+        if (
+            "inside ellipsoid" not in msg
+            and "reentry" not in msg
+            and "altitude" not in msg
+        ):
+            raise
+
+    lo_s = step_s
+    hi_s = YEAR_SECONDS
+    best_states: list[Any] = []
+    for _ in range(7):
+        mid_s = 0.5 * (lo_s + hi_s)
+        try:
+            ephem = num_mod.propagate_orekit_dsst(
+                sat, duration_s=mid_s, step_s=step_s, config=cfg
+            )
+            best_states = ephem.segments[0].states
+            lo_s = mid_s
+        except (OrekitException, RuntimeError, ValueError):
+            hi_s = mid_s
+
+    reentry_day = lo_s / 86400.0
+    return best_states, reentry_day
+
+
+def render_one_year_decay_section() -> None:
+    """Render interactive 1-Year Orbital Decay & Lifetime Forecast workbench (Orekit DSST)."""
+    st.divider()
+    st.header("1-Year Orbital Decay & Lifetime Forecast (Orekit DSST + NRLMSISE-00)")
+    st.caption(
+        "Propagate a 365.25-day trajectory using Draper Semianalytical Satellite Theory (DSST) "
+        "across Solar Minimum, Moderate, and Solar Maximum space-weather conditions."
+    )
+
+    col_cfg, col_out = st.columns([1.05, 1.45], gap="large")
+
+    with col_cfg:
+        alt_km = float(
+            st.slider(
+                "Initial Mean Altitude (km)",
+                min_value=280,
+                max_value=800,
+                value=500,
+                step=10,
+                key="yr1_alt",
+            )
+        )
+        c1, c2 = st.columns(2)
+        inc_deg = float(
+            c1.number_input(
+                "Inclination (deg)",
+                min_value=0.0,
+                max_value=180.0,
+                value=97.4,
+                step=0.1,
+                key="yr1_inc",
+            )
+        )
+        mass_kg = float(
+            c2.number_input(
+                "Spacecraft Mass (kg)",
+                min_value=10.0,
+                max_value=20000.0,
+                value=1000.0,
+                step=50.0,
+                key="yr1_mass",
+            )
+        )
+        c3, c4 = st.columns(2)
+        area_m2 = float(
+            c3.number_input(
+                "Drag Area (m²)",
+                min_value=0.1,
+                max_value=100.0,
+                value=4.0,
+                step=0.5,
+                key="yr1_area",
+            )
+        )
+        cd_val = float(
+            c4.number_input(
+                "Drag Coeff Cd",
+                min_value=1.0,
+                max_value=4.0,
+                value=2.2,
+                step=0.1,
+                key="yr1_cd",
+            )
+        )
+        run_1yr = st.button(
+            "Run 1-Year Space-Weather Forecast",
+            type="primary",
+            use_container_width=True,
+        )
+
+    with col_out:
+        if run_1yr:
+            with st.spinner(
+                "Propagating 365.25 days via Orekit DSST Semianalytical Engine..."
+            ):
+                step_hours = 12.0
+                step_s = step_hours * 3600.0
+                a_m = RE_WGS84 + alt_km * 1000.0
+                inc_rad = math.radians(inc_deg)
+                v_c = math.sqrt(MU_EARTH / a_m)
+
+                sat = SatelliteInput(
+                    satellite_name=f"LEO-{int(alt_km)}KM-1YR",
+                    epoch="2026-12-16T00:00:00Z",
+                    coordinate_frame="GCRF",
+                    position_m=Vector3D(x=a_m, y=0.0, z=0.0),
+                    velocity_m_s=Vector3D(
+                        x=0.0, y=v_c * math.cos(inc_rad), z=v_c * math.sin(inc_rad)
+                    ),
+                    source_format="manual",
+                )
+
+                ana_ephem = num_mod.propagate_orekit_analytical(
+                    sat,
+                    duration_s=YEAR_SECONDS,
+                    step_s=step_s,
+                    config=num_mod.OrekitPropagatorConfig(
+                        gravity_degree=6, gravity_order=0
+                    ),
+                )
+                days_ana, alts_ana, draan_ana = _extract_mean_alt_and_raan(
+                    ana_ephem.segments[0].states, step_hours
+                )
+
+                scenarios = [
+                    ("Solar Minimum (F10.7=75, Ap=5)", 75.0, 5.0, "#22c55e"),
+                    ("Moderate Solar (F10.7=140, Ap=15)", 140.0, 15.0, "#38bdf8"),
+                    ("Solar Maximum Storm (F10.7=220, Ap=35)", 220.0, 35.0, "#f43f5e"),
+                ]
+
+                fig = go.Figure()
+                fig.add_trace(
+                    go.Scatter(
+                        x=days_ana,
+                        y=alts_ana,
+                        mode="lines",
+                        name="Vacuum J2-J6 Baseline (No Drag)",
+                        line={"color": "#94a3b8", "dash": "dot", "width": 2},
+                    )
+                )
+
+                summary_rows: list[dict[str, Any]] = []
+                kpi_texts: list[str] = []
+
+                for label, f107, ap, color in scenarios:
+                    cfg = num_mod.OrekitPropagatorConfig(
+                        min_step_s=600.0,
+                        max_step_s=43200.0,
+                        position_tolerance_m=10.0,
+                        mass_kg=mass_kg,
+                        gravity_degree=6,
+                        gravity_order=0,
+                        enable_drag=True,
+                        atmosphere_model="nrlmsise00",
+                        space_weather_source="CUSTOM_FLUX",
+                        solar_f107_daily=f107,
+                        solar_f107_mean=f107,
+                        geomagnetic_ap=ap,
+                        drag_coeff_cd=cd_val,
+                        drag_area_m2=area_m2,
+                        enable_srp=True,
+                        enable_sun_gravity=True,
+                        enable_moon_gravity=True,
+                        dsst_propagation_type="MEAN",
+                        dsst_initial_state_type="OSCULATING",
+                    )
+                    states, reentry_day = _propagate_dsst_with_reentry_bisection(
+                        sat, cfg, step_s
+                    )
+                    if states:
+                        days_s, alts_s, draan_s = _extract_mean_alt_and_raan(
+                            states, step_hours
+                        )
+                        fig.add_trace(
+                            go.Scatter(
+                                x=days_s,
+                                y=alts_s,
+                                mode="lines",
+                                name=label,
+                                line={"color": color, "width": 2.5},
+                            )
+                        )
+                        final_alt = float(alts_s[-1])
+                        decay_km = final_alt - alt_km
+                    else:
+                        final_alt = 120.0
+                        decay_km = 120.0 - alt_km
+                        draan_s = 0.0
+
+                    if reentry_day is not None:
+                        status = f"Re-entry (~Day {reentry_day:.0f})"
+                        kpi_texts.append(f"Re-entry Day {reentry_day:.0f}")
+                    else:
+                        status = "Survives 365.25 Days"
+                        kpi_texts.append(f"{decay_km:+.1f} km")
+
+                    summary_rows.append(
+                        {
+                            "Space-Weather Scenario": label,
+                            "Initial Alt (km)": round(alt_km, 2),
+                            "End Alt (km)": round(final_alt, 2),
+                            "1-Yr Decay (km)": round(decay_km, 2),
+                            "RAAN Shift (deg)": round(draan_s, 2),
+                            "1-Year Status": status,
+                        }
+                    )
+
+                fig.add_hline(
+                    y=120.0,
+                    line_dash="dash",
+                    line_color="#f59e0b",
+                    annotation_text="Re-entry Interface (120 km)",
+                )
+                fig.update_layout(
+                    height=370,
+                    margin={"l": 10, "r": 10, "t": 25, "b": 10},
+                    paper_bgcolor="rgba(0,0,0,0)",
+                    plot_bgcolor="rgba(15,23,42,0.35)",
+                    xaxis_title="Elapsed Time (Days)",
+                    yaxis_title="Mean Orbital Altitude (km)",
+                    legend={
+                        "orientation": "h",
+                        "yanchor": "bottom",
+                        "y": 1.02,
+                        "x": 0.0,
+                    },
+                )
+
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric(
+                    "1-Yr RAAN Shift", f"{draan_ana:+.1f}°", delta="Sun-Sync = +360°"
+                )
+                m2.metric("Solar Min (F10.7=75)", kpi_texts[0])
+                m3.metric("Moderate (F10.7=140)", kpi_texts[1])
+                m4.metric("Solar Max (F10.7=220)", kpi_texts[2])
+
+                st.plotly_chart(fig, use_container_width=True)
+                df_summary = pd.DataFrame(summary_rows)
+                st.dataframe(df_summary, use_container_width=True, hide_index=True)
+                st.download_button(
+                    "Download 1-Year Forecast (CSV)",
+                    data=df_summary.to_csv(index=False),
+                    file_name="orbital_decay_1year_forecast.csv",
+                    mime="text/csv",
+                )
+        else:
+            st.info(
+                "Configure satellite altitude, mass, and drag area on the left, then click "
+                "**Run 1-Year Space-Weather Forecast**."
             )

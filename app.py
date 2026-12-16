@@ -2079,3 +2079,4 @@ if mission_objects:
         )
 
 render_orbit_determination_section()
+render_one_year_decay_section()
