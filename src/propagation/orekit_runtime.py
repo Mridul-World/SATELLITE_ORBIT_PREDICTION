@@ -2,16 +2,15 @@
 
 from __future__ import annotations
 
-from pathlib import Path
-
-import jpype
-
 # [NASA_OREKIT_BOOTSTRAP_START]
 import logging as _bl
 import os as _bo
 import urllib.error as _bue
 import urllib.request as _bur
+from pathlib import Path
 from pathlib import Path as _BP
+
+import jpype
 
 _BLOG = _bl.getLogger(__name__)
 DEFAULT_OREKIT_DATA_URLS: tuple[str, ...] = (

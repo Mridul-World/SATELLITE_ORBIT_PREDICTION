@@ -261,3 +261,15 @@ python -m ruff format --check .
 python -m ruff check .
 python -m pytest -v
 ```
+
+---
+
+## Docker Deployment & CI
+
+Launch the entire console (OpenJDK 17 + Python 3.10 + `orekit-data.zip` + Streamlit) with one command:
+
+```bash
+docker compose up --build
+```
+
+Every push and pull request to `main` automatically runs `.github/workflows/ci.yml` (`ruff` lint + `pytest` suite).

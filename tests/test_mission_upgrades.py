@@ -326,3 +326,48 @@ def test_eclipse_detector_and_power_budget_summary() -> None:
 
 
 # [NASA_V11_TESTS_END]
+
+
+# [NASA_BOOTSTRAP_TEST_START]
+def test_ensure_orekit_data_downloads_and_caches(
+    tmp_path: object, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import urllib.request
+    from pathlib import Path as _Path
+
+    from src.propagation.orekit_runtime import ensure_orekit_data
+
+    target = _Path(str(tmp_path)) / "orekit-data"
+    monkeypatch.setenv("OREKIT_AUTO_DOWNLOAD", "0")
+    with pytest.raises(FileNotFoundError):
+        ensure_orekit_data(data_dir=target)
+
+    monkeypatch.setenv("OREKIT_AUTO_DOWNLOAD", "1")
+    payload = b"PK" + bytes(2048)
+
+    class _Resp:
+        def read(self) -> bytes:
+            return payload
+
+        def __enter__(self) -> object:
+            return self
+
+        def __exit__(self, *_a: object) -> None:
+            return None
+
+    calls = 0
+
+    def _mock_open(*_a: object, **_kw: object) -> _Resp:
+        nonlocal calls
+        calls += 1
+        return _Resp()
+
+    monkeypatch.setattr(urllib.request, "urlopen", _mock_open)
+    saved = ensure_orekit_data(data_dir=target)
+    assert saved == target / "orekit-data.zip"
+    assert saved.stat().st_size == len(payload)
+    assert ensure_orekit_data(data_dir=target) == saved
+    assert calls == 1
+
+
+# [NASA_BOOTSTRAP_TEST_END]
