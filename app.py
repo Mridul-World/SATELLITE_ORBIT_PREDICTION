@@ -1211,9 +1211,14 @@ with st.sidebar:
                 "Manual Keplerian Elements",
                 "Manual TLE Paste",
                 "Upload Any File (.opm/.oem/.sp3/.tle/.csv/.xlsx/.json/.xml/.txt)",
+                "Keplerian Elements (6-DOF)",
+                "Equinoctial Elements (GEO/MEO)",
+                "Geodetic / Launch Injection (SECO)",
+                "CCSDS OMM / OEM Ephemeris",
             ],
             index=2 if is_tle_engine else 0,
             label_visibility="collapsed",
+            key="sidebar_input_source_mode",
         )
 
     uploaded_file = None
@@ -1272,8 +1277,8 @@ with st.sidebar:
 
         ALL_FRAMES = ["GCRF", "EME2000", "ITRF", "TEME", "TOD", "MOD"]
 
-        if state_input_mode in ("Manual Cartesian State", *OPERATOR_EXTRA_MODES):
-            if state_input_mode == "Manual Cartesian State":
+        if input_mode in ("Manual Cartesian State", *OPERATOR_EXTRA_MODES):
+            if input_mode == "Manual Cartesian State":
                 sat_name = st.text_input("Satellite Name", value="SENTINEL-LEO")
                 c1, c2 = st.columns([1.8, 1.2])
                 epoch_str = c1.text_input("Epoch (UTC)", value="2026-12-15T00:00:00Z")
@@ -1297,7 +1302,7 @@ with st.sidebar:
                     vel_x,
                     vel_y,
                     vel_z,
-                ) = render_sidebar_operator_input_block(state_input_mode)
+                ) = render_sidebar_operator_input_block(input_mode)
 
         elif input_mode == "Manual Keplerian Elements":
             default_k_name = preset_data["name"] if preset_data else "KEPLER-SAT"
