@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from src.ui.od_and_fidelity_panel import (
     apply_high_accuracy_hook,
+    render_one_year_decay_section,
     render_orbit_determination_section,
 )
 
