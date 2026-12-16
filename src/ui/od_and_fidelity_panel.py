@@ -127,7 +127,20 @@ def _compute_ground_track_dataframe(states: list[Any], sat_name: str) -> pd.Data
     from org.orekit.time import AbsoluteDate, TimeScalesFactory
     from org.orekit.utils import Constants, IERSConventions
 
-    num_mod._ensure_orekit_jvm()
+    import orekit
+
+    if orekit.getVMEnv() is None:
+        orekit.initVM()
+    for _fn_name in (
+        "_ensure_orekit_jvm",
+        "_init_orekit",
+        "init_orekit",
+        "ensure_orekit_initialized",
+    ):
+        _fn = getattr(num_mod, _fn_name, None)
+        if callable(_fn):
+            _fn()
+            break
     utc = TimeScalesFactory.getUTC()
     gcrf = FramesFactory.getGCRF()
     itrf = FramesFactory.getITRF(IERSConventions.IERS_2010, True)
