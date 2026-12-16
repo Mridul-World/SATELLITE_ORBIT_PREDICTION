@@ -95,6 +95,10 @@ def _render_sidebar_live_orekit_fetcher() -> None:
                         if p_key in live_dict:
                             for wk in w_keys:
                                 st.session_state[wk] = live_dict[p_key]
+                    src_w_keys = key_map.get("_input_source_widget_key", [])
+                    manual_vals = key_map.get("_manual_option_value", [])
+                    if src_w_keys and manual_vals:
+                        st.session_state[src_w_keys[0]] = manual_vals[0]
                     st.session_state["live_fetched_bundle"] = {
                         **bundle,
                         "space_weather": sw,
