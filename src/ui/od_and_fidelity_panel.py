@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import json
 import math
 from typing import Any
@@ -10,6 +11,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from streamlit.runtime.scriptrunner import get_script_run_ctx
 
 from src.input_handlers.models import SatelliteInput, Vector3D
 from src.orbit.orbit_determination import (
@@ -55,17 +57,17 @@ def apply_high_accuracy_hook() -> None:
             step_s: float = 60.0,
             config: Any = None,
         ) -> Any:
-            if st.session_state.get("ultra_high_accuracy_mode", False):
+            if get_script_run_ctx() is not None and st.session_state.get(
+                "ultra_high_accuracy_mode", False
+            ):
                 cfg_cls = num_mod.OrekitPropagatorConfig
                 if hasattr(cfg_cls, "high_accuracy"):
                     config = cfg_cls.high_accuracy()
             ephem = orig_fn(
                 satellite, duration_s=duration_s, step_s=step_s, config=config
             )
-            try:
+            if get_script_run_ctx() is not None:
                 st.session_state["latest_propagated_ephemeris"] = ephem
-            except Exception:
-                pass
             return ephem
 
         _wrapped_propagate._ultra_wrapped = True  # type: ignore[attr-defined]
@@ -73,7 +75,7 @@ def apply_high_accuracy_hook() -> None:
 
 
 def classify_ground_destination(lat_deg: float, lon_deg: float) -> str:
-    """Return human-readable ground overflight region / destination for WGS84 (lat, lon)."""
+    """Return human-readable ground overflight region for WGS84 (lat, lon)."""
     lon = ((lon_deg + 180.0) % 360.0) - 180.0
     lat = lat_deg
 
@@ -119,67 +121,144 @@ def classify_ground_destination(lat_deg: float, lon_deg: float) -> str:
     return "Pacific Ocean"
 
 
+def _gcrf_to_wgs84_and_chennai(
+    x_m: float, y_m: float, z_m: float, epoch_utc: str
+) -> tuple[float, float, float, float, float]:
+    """Convert GCRF (m) to WGS84 (lat, lon, alt_km) plus Chennai slant range and elevation."""
+    dt = datetime.fromisoformat(epoch_utc.replace("Z", "+00:00")).astimezone(
+        timezone.utc
+    )
+    yr, mo, dy = dt.year, dt.month, dt.day
+    hr = dt.hour + dt.minute / 60.0 + (dt.second + dt.microsecond / 1e6) / 3600.0
+    if mo <= 2:
+        yr -= 1
+        mo += 12
+    a_val = yr // 100
+    b_val = 2 - a_val + (a_val // 4)
+    jd = (
+        int(365.25 * (yr + 4716))
+        + int(30.6001 * (mo + 1))
+        + dy
+        + hr / 24.0
+        + b_val
+        - 1524.5
+    )
+
+    t_ut1 = jd - 2451545.0
+    era = (2.0 * math.pi * (0.7790572732640 + 1.00273781191135448 * t_ut1)) % (
+        2.0 * math.pi
+    )
+    cos_e, sin_e = math.cos(era), math.sin(era)
+    x_ecef = cos_e * x_m + sin_e * y_m
+    y_ecef = -sin_e * x_m + cos_e * y_m
+    z_ecef = z_m
+
+    a = RE_WGS84
+    f = 1.0 / 298.257223563
+    b = a * (1.0 - f)
+    e2 = 1.0 - (b * b) / (a * a)
+    ep2 = (a * a - b * b) / (b * b)
+
+    p = math.hypot(x_ecef, y_ecef)
+    lon_rad = math.atan2(y_ecef, x_ecef)
+    theta = math.atan2(z_ecef * a, p * b)
+    lat_rad = math.atan2(
+        z_ecef + ep2 * b * (math.sin(theta) ** 3),
+        p - e2 * a * (math.cos(theta) ** 3),
+    )
+    sin_lat = math.sin(lat_rad)
+    n_val = a / math.sqrt(1.0 - e2 * sin_lat * sin_lat)
+    alt_m = (
+        (p / math.cos(lat_rad)) - n_val
+        if abs(math.cos(lat_rad)) > 1e-10
+        else abs(z_ecef) - b
+    )
+
+    gs_lat = math.radians(CHENNAI_LAT)
+    gs_lon = math.radians(CHENNAI_LON)
+    n_gs = a / math.sqrt(1.0 - e2 * (math.sin(gs_lat) ** 2))
+    gs_x = (n_gs + CHENNAI_ALT_M) * math.cos(gs_lat) * math.cos(gs_lon)
+    gs_y = (n_gs + CHENNAI_ALT_M) * math.cos(gs_lat) * math.sin(gs_lon)
+    gs_z = (n_gs * (1.0 - e2) + CHENNAI_ALT_M) * math.sin(gs_lat)
+
+    dx, dy_e, dz = x_ecef - gs_x, y_ecef - gs_y, z_ecef - gs_z
+    rng_m = math.sqrt(dx * dx + dy_e * dy_e + dz * dz)
+    up_x = math.cos(gs_lat) * math.cos(gs_lon)
+    up_y = math.cos(gs_lat) * math.sin(gs_lon)
+    up_z = math.sin(gs_lat)
+    sin_el = (dx * up_x + dy_e * up_y + dz * up_z) / max(rng_m, 1.0)
+    el_deg = math.degrees(math.asin(max(-1.0, min(1.0, sin_el))))
+
+    return (
+        math.degrees(lat_rad),
+        math.degrees(lon_rad),
+        alt_m / 1000.0,
+        rng_m / 1000.0,
+        el_deg,
+    )
+
+
 def _compute_ground_track_dataframe(states: list[Any], sat_name: str) -> pd.DataFrame:
-    """Convert GCRF states to exact WGS84 Lat, Lon, Altitude, Destination, and Chennai slant range."""
-    from org.hipparchus.geometry.euclidean.threed import Vector3D as OrekitVec
-    from org.orekit.bodies import GeodeticPoint, OneAxisEllipsoid
-    from org.orekit.frames import FramesFactory, TopocentricFrame
-    from org.orekit.time import AbsoluteDate, TimeScalesFactory
-    from org.orekit.utils import Constants, IERSConventions
-
-    import orekit
-
-    if orekit.getVMEnv() is None:
-        orekit.initVM()
-    for _fn_name in (
-        "_ensure_orekit_jvm",
-        "_init_orekit",
-        "init_orekit",
-        "ensure_orekit_initialized",
-    ):
-        _fn = getattr(num_mod, _fn_name, None)
-        if callable(_fn):
-            _fn()
-            break
-    utc = TimeScalesFactory.getUTC()
-    gcrf = FramesFactory.getGCRF()
-    itrf = FramesFactory.getITRF(IERSConventions.IERS_2010, True)
-    earth = OneAxisEllipsoid(
-        Constants.WGS84_EARTH_EQUATORIAL_RADIUS,
-        Constants.WGS84_EARTH_FLATTENING,
-        itrf,
-    )
-    chennai_pt = GeodeticPoint(
-        math.radians(CHENNAI_LAT), math.radians(CHENNAI_LON), CHENNAI_ALT_M
-    )
-    chennai_topo = TopocentricFrame(earth, chennai_pt, "CHENNAI-GS1")
-
-    t0 = AbsoluteDate(states[0].epoch.replace("Z", ""), utc)
+    """Convert GCRF states to WGS84 Lat, Lon, Altitude, Destination, and Chennai range."""
+    t0 = datetime.fromisoformat(states[0].epoch.replace("Z", "+00:00"))
     rows: list[dict[str, Any]] = []
 
-    for idx, st in enumerate(states):
-        epoch_str = st.epoch
-        date = AbsoluteDate(epoch_str.replace("Z", ""), utc)
-        elapsed_hr = float(date.durationFrom(t0)) / 3600.0
-        pos_gcrf = OrekitVec(
-            float(st.position_m.x), float(st.position_m.y), float(st.position_m.z)
+    use_orekit_frames = False
+    try:
+        from org.hipparchus.geometry.euclidean.threed import Vector3D as OrekitVec
+        from org.orekit.bodies import GeodeticPoint, OneAxisEllipsoid
+        from org.orekit.frames import FramesFactory, TopocentricFrame
+        from org.orekit.time import AbsoluteDate, TimeScalesFactory
+        from org.orekit.utils import Constants, IERSConventions
+
+        utc = TimeScalesFactory.getUTC()
+        gcrf = FramesFactory.getGCRF()
+        itrf = FramesFactory.getITRF(IERSConventions.IERS_2010, True)
+        earth = OneAxisEllipsoid(
+            Constants.WGS84_EARTH_EQUATORIAL_RADIUS,
+            Constants.WGS84_EARTH_FLATTENING,
+            itrf,
         )
-        xf = gcrf.getTransformTo(itrf, date)
-        pos_itrf = xf.transformPosition(pos_gcrf)
-        geo = earth.transform(pos_itrf, itrf, date)
+        chennai_pt = GeodeticPoint(
+            math.radians(CHENNAI_LAT), math.radians(CHENNAI_LON), CHENNAI_ALT_M
+        )
+        chennai_topo = TopocentricFrame(earth, chennai_pt, "CHENNAI-GS1")
+        use_orekit_frames = True
+    except ImportError:
+        use_orekit_frames = False
 
-        lat_deg = math.degrees(float(geo.getLatitude()))
-        lon_deg = math.degrees(float(geo.getLongitude()))
-        alt_km = float(geo.getAltitude()) / 1000.0
-
-        el_deg = math.degrees(float(chennai_topo.getElevation(pos_itrf, itrf, date)))
-        rng_km = float(chennai_topo.getRange(pos_itrf, itrf, date)) / 1000.0
-
+    for idx, state in enumerate(states):
+        epoch_str = state.epoch
+        dt_now = datetime.fromisoformat(epoch_str.replace("Z", "+00:00"))
+        elapsed_hr = (dt_now - t0).total_seconds() / 3600.0
+        px, py, pz = (
+            float(state.position_m.x),
+            float(state.position_m.y),
+            float(state.position_m.z),
+        )
         vx, vy, vz = (
-            float(st.velocity_m_s.x),
-            float(st.velocity_m_s.y),
-            float(st.velocity_m_s.z),
+            float(state.velocity_m_s.x),
+            float(state.velocity_m_s.y),
+            float(state.velocity_m_s.z),
         )
+
+        if use_orekit_frames:
+            date = AbsoluteDate(epoch_str.replace("Z", ""), utc)
+            pos_gcrf = OrekitVec(px, py, pz)
+            pos_itrf = gcrf.getTransformTo(itrf, date).transformPosition(pos_gcrf)
+            geo = earth.transform(pos_itrf, itrf, date)
+            lat_deg = math.degrees(float(geo.getLatitude()))
+            lon_deg = math.degrees(float(geo.getLongitude()))
+            alt_km = float(geo.getAltitude()) / 1000.0
+            el_deg = math.degrees(
+                float(chennai_topo.getElevation(pos_itrf, itrf, date))
+            )
+            rng_km = float(chennai_topo.getRange(pos_itrf, itrf, date)) / 1000.0
+        else:
+            lat_deg, lon_deg, alt_km, rng_km, el_deg = _gcrf_to_wgs84_and_chennai(
+                px, py, pz, epoch_str
+            )
+
         speed_km_s = math.sqrt(vx * vx + vy * vy + vz * vz) / 1000.0
         dest = classify_ground_destination(lat_deg, lon_deg)
 
@@ -196,9 +275,9 @@ def _compute_ground_track_dataframe(states: list[Any], sat_name: str) -> pd.Data
                 "Speed (km/s)": round(speed_km_s, 4),
                 "Chennai Slant Range (km)": round(rng_km, 1),
                 "Chennai Elevation (deg)": round(el_deg, 2),
-                "X_GCRF (km)": round(float(st.position_m.x) / 1000.0, 3),
-                "Y_GCRF (km)": round(float(st.position_m.y) / 1000.0, 3),
-                "Z_GCRF (km)": round(float(st.position_m.z) / 1000.0, 3),
+                "X_GCRF (km)": round(px / 1000.0, 3),
+                "Y_GCRF (km)": round(py / 1000.0, 3),
+                "Z_GCRF (km)": round(pz / 1000.0, 3),
                 "Vx_GCRF (km/s)": round(vx / 1000.0, 5),
                 "Vy_GCRF (km/s)": round(vy / 1000.0, 5),
                 "Vz_GCRF (km/s)": round(vz / 1000.0, 5),
@@ -534,23 +613,24 @@ def _build_animated_ground_track_figure(
         ]
     )
 
-    frames = [
-        go.Frame(
-            name=str(k),
-            data=[
-                go.Scattergeo(
-                    lon=[float(lons[k])],
-                    lat=[float(lats[k])],
-                    text=[
-                        f"{df['Latitude (deg)'].iloc[k]:.2f}°, {df['Longitude (deg)'].iloc[k]:.2f}° "
-                        f"({df['Destination / Overflight Region'].iloc[k]})"
-                    ],
-                )
-            ],
-            traces=[2],
+    frames: list[go.Frame] = []
+    for k in frame_indices:
+        lat_val = df["Latitude (deg)"].iloc[k]
+        lon_val = df["Longitude (deg)"].iloc[k]
+        reg_val = df["Destination / Overflight Region"].iloc[k]
+        frames.append(
+            go.Frame(
+                name=str(k),
+                data=[
+                    go.Scattergeo(
+                        lon=[float(lons[k])],
+                        lat=[float(lats[k])],
+                        text=[f"{lat_val:.2f}°, {lon_val:.2f}° ({reg_val})"],
+                    )
+                ],
+                traces=[2],
+            )
         )
-        for k in frame_indices
-    ]
     fig.frames = frames
     fig.update_geos(
         projection_type="natural earth",
@@ -605,7 +685,7 @@ def _build_animated_ground_track_figure(
 
 
 def render_orbit_determination_section() -> None:
-    """Render unified 4-tab Interactive Moving Orbit, Lat/Lon/Destination CSV, OD & 1-Yr Decay UI."""
+    """Render 4-tab Interactive Moving Orbit, Ground-Track CSV, OD & 1-Yr Decay UI."""
     st.divider()
     st.header("Interactive Moving Orbit, Ground-Track CSV & Astrodynamics Suite")
 
@@ -698,11 +778,11 @@ def render_orbit_determination_section() -> None:
 
     with tab_csv:
         st.subheader(
-            "Exact Geodetic Coordinates (Latitude, Longitude, Altitude) & Ground Destination"
+            "Exact Geodetic Coordinates (Latitude, Longitude, Altitude) & Destination"
         )
         st.caption(
-            "Computed in the rotating WGS84 ITRF Earth-fixed frame via Orekit IERS_2010 transformations. "
-            "Export the complete time-stamped dataset to CSV below."
+            "Computed in the rotating WGS84 Earth-fixed frame. Export the complete time-stamped "
+            "Latitude, Longitude, Altitude, and Destination dataset to CSV below."
         )
         df_gt: pd.DataFrame | None = st.session_state.get("latest_ground_track_df")
         if df_gt is None or df_gt.empty:
@@ -882,15 +962,15 @@ def _render_od_tab_content() -> None:
                     rng = np.random.default_rng(11)
                     obs = [
                         PositionObservation(
-                            epoch_utc=st.epoch,
+                            epoch_utc=state.epoch,
                             position_m=(
-                                st.position_m.x + float(rng.normal(0.0, sigma_m)),
-                                st.position_m.y + float(rng.normal(0.0, sigma_m)),
-                                st.position_m.z + float(rng.normal(0.0, sigma_m)),
+                                state.position_m.x + float(rng.normal(0.0, sigma_m)),
+                                state.position_m.y + float(rng.normal(0.0, sigma_m)),
+                                state.position_m.z + float(rng.normal(0.0, sigma_m)),
                             ),
                             sigma_m=sigma_m,
                         )
-                        for st in truth_ephem.segments[0].states
+                        for state in truth_ephem.segments[0].states
                     ]
 
                 guess_r0 = true_r0 + pos_offset
@@ -1014,10 +1094,13 @@ def _extract_mean_alt_and_raan(
     """Compute elapsed days, mean semi-major axis altitude (km), and total RAAN drift (deg)."""
     mean_alts: list[float] = []
     raans: list[float] = []
-    for st in states:
-        r = np.array([st.position_m.x, st.position_m.y, st.position_m.z], dtype=float)
+    for state in states:
+        r = np.array(
+            [state.position_m.x, state.position_m.y, state.position_m.z], dtype=float
+        )
         v = np.array(
-            [st.velocity_m_s.x, st.velocity_m_s.y, st.velocity_m_s.z], dtype=float
+            [state.velocity_m_s.x, state.velocity_m_s.y, state.velocity_m_s.z],
+            dtype=float,
         )
         r_norm = float(np.linalg.norm(r))
         v_sq = float(np.dot(v, v))
@@ -1307,4 +1390,3 @@ def _render_one_year_decay_tab_content() -> None:
 
 def render_one_year_decay_section() -> None:
     """Backward-compatible entry point (now rendered inside Tab 4 of the unified suite)."""
-    return None
