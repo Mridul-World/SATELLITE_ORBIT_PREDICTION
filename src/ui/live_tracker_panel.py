@@ -46,9 +46,8 @@ J2_WGS84 = -math.sqrt(5.0) * C20_BAR_WGS84  # 1.082626173852e-3
 _ROOT = Path(__file__).resolve().parents[2]
 _TLE_CACHE_DIR = _ROOT / "data" / "tle"
 _TLE_TTL_S = 1800.0  # 30-min CelesTrak cache TTL
-_SAMPLE_STEP_S = 20.0
-_PAST_WINDOW_S = 2700.0  # -45 min solid trail
-_FUTURE_WINDOW_S = 6000.0  # +100 min (~1.08 ISS orbits, >1.5 hr live runway)
+_TRACK_SAMPLES = 300
+_RING_SAMPLES = 128
 _SEC_TO_DEG_DAY = (180.0 / math.pi) * 86400.0
 _RK4_FAST_HORIZON_S = 10800.0
 
@@ -940,7 +939,6 @@ def _descriptor_from_omm(rec: dict[str, Any]) -> dict[str, Any]:
 
 
 def _find_active_propagated_ephem() -> dict[str, Any] | None:
-    """Scan st.session_state for the active propagated Ephemeris object."""
     preferred_keys = (
         "__lt_active_ephem__",
         "last_ephem",
@@ -1121,15 +1119,62 @@ def _resolve_live_descriptor(
     return _resolve_live_descriptor("ISS Live (25544)", "25544", force_refresh=False)
 
 
+def _eval_descriptor_vec(
+    desc: dict[str, Any],
+    dt_u: datetime,
+    satrec: Any | None,
+) -> tuple[np.ndarray, np.ndarray, str, bool]:
+    """Return (r_vec_km, v_vec_kms, model_label, is_already_ecef) at dt_u."""
+    stype = desc["source_type"]
+    if satrec is not None:
+        jd, fr = datetime_to_jd_fr(dt_u)
+        err, rt, vt = satrec.sgp4(jd, fr)
+        if err == 0:
+            lbl = "SGP4 Live" if stype == "tle" else "OMM-SGP4 Live"
+            return np.asarray(rt, dtype=float), np.asarray(vt, dtype=float), lbl, False
+        tle = desc["tle"]
+        dt_ep = (dt_u - tle["epoch_utc"]).total_seconds()
+        r_v, v_v = propagate_j2_secular_elements(
+            tle["a_km"],
+            tle["ecc"],
+            tle["inc_rad"],
+            tle["raan_rad"],
+            tle["argp_rad"],
+            tle["mean_anom_rad"],
+            dt_ep,
+            enable_j2=True,
+        )
+        return r_v, v_v, "J2 Fallback", False
+
+    if stype in {"tle", "omm"}:
+        tle = desc["tle"]
+        dt_ep = (dt_u - tle["epoch_utc"]).total_seconds()
+        r_v, v_v = propagate_j2_secular_elements(
+            tle["a_km"],
+            tle["ecc"],
+            tle["inc_rad"],
+            tle["raan_rad"],
+            tle["argp_rad"],
+            tle["mean_anom_rad"],
+            dt_ep,
+            enable_j2=True,
+        )
+        return r_v, v_v, "J2 Live", False
+
+    r_v, v_v, lbl = eval_oem_at(desc["oem"], dt_u)
+    is_ecef = bool(desc["oem"].get("is_ecef", False)) and "J2" not in lbl
+    return r_v, v_v, lbl, is_ecef
+
+
 def sample_live_trajectory(
     desc: dict[str, Any],
     center_utc: datetime,
     *,
-    past_s: float = _PAST_WINDOW_S,
-    future_s: float = _FUTURE_WINDOW_S,
-    step_s: float = _SAMPLE_STEP_S,
+    past_s: float | None = None,
+    future_s: float | None = None,
+    step_s: float | None = None,
 ) -> dict[str, Any]:
-    """Sample exact rotating ECEF (x, y, z, vx, vy, vz) over [center-past, center+future]."""
+    """Sample full-orbit ECEF ground track AND closed 3D inertial orbital ring."""
     stype = desc["source_type"]
     satrec = None
     if _HAS_SGP4 and Satrec is not None:
@@ -1145,70 +1190,39 @@ def sample_live_trajectory(
             except (KeyError, TypeError, ValueError, RuntimeError):
                 satrec = None
 
-    t0_s = center_utc.timestamp() - float(past_s)
-    total_s = float(past_s) + float(future_s)
-    n_steps = max(2, math.ceil(total_s / float(step_s)))
-    actual_step_s = total_s / n_steps
-
-    pts: list[list[float]] = []
-    model_lbl = "SGP4" if satrec is not None else "J2"
-    period_s = 5575.0
-    speed_ref_kms = 7.66
-    max_r_re = 1.10
-    is_oem_ecef = bool(stype == "oem" and desc["oem"].get("is_ecef", False))
-
     if stype in {"tle", "omm"}:
         period_s = float(desc["tle"]["period_s"])
     elif stype == "oem":
         first_row = desc["oem"]["rows"][0]
         period_s = orbital_period_s(first_row[1], first_row[2])
+    else:
+        period_s = 5575.0
+
+    # Adaptive window: ALWAYS covers at least 1.15 full orbits for LEO, MEO, and GEO!
+    eff_past_s = float(past_s) if past_s is not None else max(2700.0, 0.52 * period_s)
+    eff_future_s = (
+        float(future_s) if future_s is not None else max(6000.0, 0.63 * period_s)
+    )
+    total_s = eff_past_s + eff_future_s
+    if step_s is not None:
+        n_steps = max(2, math.ceil(total_s / float(step_s)))
+    else:
+        n_steps = _TRACK_SAMPLES
+    actual_step_s = total_s / n_steps
+
+    t0_s = center_utc.timestamp() - eff_past_s
+    pts: list[list[float]] = []
+    model_lbl = "SGP4" if satrec is not None else "J2"
+    speed_ref_kms = 7.66
+    max_r_re = 1.10
 
     for i in range(n_steps + 1):
         t_cur = t0_s + i * actual_step_s
         dt_u = datetime.fromtimestamp(t_cur, tz=timezone.utc)
         theta = gmst_rad(dt_u)
-        r_vec: np.ndarray
-        v_vec: np.ndarray
+        r_vec, v_vec, model_lbl, is_ecef = _eval_descriptor_vec(desc, dt_u, satrec)
 
-        if satrec is not None:
-            jd, fr = datetime_to_jd_fr(dt_u)
-            err, rt, vt = satrec.sgp4(jd, fr)
-            if err == 0:
-                r_vec = np.asarray(rt, dtype=float)
-                v_vec = np.asarray(vt, dtype=float)
-                model_lbl = "SGP4 Live" if stype == "tle" else "OMM-SGP4 Live"
-            else:
-                tle = desc["tle"]
-                dt_ep = (dt_u - tle["epoch_utc"]).total_seconds()
-                r_vec, v_vec = propagate_j2_secular_elements(
-                    tle["a_km"],
-                    tle["ecc"],
-                    tle["inc_rad"],
-                    tle["raan_rad"],
-                    tle["argp_rad"],
-                    tle["mean_anom_rad"],
-                    dt_ep,
-                    enable_j2=True,
-                )
-                model_lbl = "J2 Fallback"
-        elif stype in {"tle", "omm"}:
-            tle = desc["tle"]
-            dt_ep = (dt_u - tle["epoch_utc"]).total_seconds()
-            r_vec, v_vec = propagate_j2_secular_elements(
-                tle["a_km"],
-                tle["ecc"],
-                tle["inc_rad"],
-                tle["raan_rad"],
-                tle["argp_rad"],
-                tle["mean_anom_rad"],
-                dt_ep,
-                enable_j2=True,
-            )
-            model_lbl = "J2 Live"
-        else:
-            r_vec, v_vec, model_lbl = eval_oem_at(desc["oem"], dt_u)
-
-        if is_oem_ecef and "J2" not in model_lbl:
+        if is_ecef:
             r_ecef = r_vec
             v_ecef = v_vec
         else:
@@ -1217,7 +1231,7 @@ def sample_live_trajectory(
 
         r_mag_re = float(np.linalg.norm(r_ecef)) / RE_KM
         max_r_re = max(max_r_re, r_mag_re)
-        if i == round(past_s / actual_step_s):
+        if i == round(eff_past_s / actual_step_s):
             speed_ref_kms = float(np.linalg.norm(v_vec))
         pts.append(
             [
@@ -1231,21 +1245,44 @@ def sample_live_trajectory(
             ]
         )
 
+    # Closed 360-degree 3D inertial orbital ring frozen at center_utc GMST
+    center_ms = center_utc.timestamp() * 1000.0
+    theta_center = gmst_rad(center_utc)
+    ring_pts: list[list[float]] = []
+    ring_step_s = period_s / _RING_SAMPLES
+    for k in range(_RING_SAMPLES + 1):
+        dt_r = center_utc + timedelta(seconds=k * ring_step_s)
+        r_vec, _v_vec, _lbl, is_ecef = _eval_descriptor_vec(desc, dt_r, satrec)
+        if is_ecef:
+            d_th = gmst_rad(dt_r) - theta_center
+            r_ring = rotate_z_teme_to_ecef(r_vec, -d_th)
+        else:
+            r_ring = rotate_z_teme_to_ecef(r_vec, theta_center)
+        ring_pts.append(
+            [
+                round(float(r_ring[0]), 2),
+                round(float(r_ring[1]), 2),
+                round(float(r_ring[2]), 2),
+            ]
+        )
+
     return {
         "name": str(desc["name"]),
         "model": model_lbl,
         "t0_ms": round(t0_s * 1000.0, 1),
+        "center_ms": round(center_ms, 1),
         "step_ms": round(actual_step_s * 1000.0, 1),
         "period_min": round(period_s / 60.0, 2),
         "speed_kms_ref": round(speed_ref_kms, 3),
         "max_r_re": round(max_r_re, 3),
         "pts": pts,
+        "ring_pts": ring_pts,
     }
 
 
 @functools.lru_cache(maxsize=1)
 def _load_earth_texture_data_uri() -> str:
-    """Reuse existing local Blue Marble / Earth texture if present, else generate crisp offline map."""
+    """Reuse existing local Blue Marble / Earth texture if present, else generate crisp high-contrast map."""
     keywords = (
         "blue_marble",
         "bluemarble",
@@ -1273,7 +1310,7 @@ def _load_earth_texture_data_uri() -> str:
                             (1024, 512), resample=Image.Resampling.LANCZOS
                         )
                         buf = io.BytesIO()
-                        conv.save(buf, format="JPEG", quality=82, optimize=True)
+                        conv.save(buf, format="JPEG", quality=84, optimize=True)
                         b64 = base64.b64encode(buf.getvalue()).decode("ascii")
                         return f"data:image/jpeg;base64,{b64}"
             except OSError:
@@ -1282,24 +1319,24 @@ def _load_earth_texture_data_uri() -> str:
     w, h = 1024, 512
     lat_frac = np.abs(np.linspace(1.0, -1.0, h))[:, None]
     arr = np.empty((h, w, 3), dtype=np.uint8)
-    arr[..., 0] = np.clip(6.0 + 7.0 * (1.0 - lat_frac), 0, 255).astype(np.uint8)
-    arr[..., 1] = np.clip(24.0 + 24.0 * (1.0 - lat_frac), 0, 255).astype(np.uint8)
-    arr[..., 2] = np.clip(50.0 + 38.0 * (1.0 - lat_frac), 0, 255).astype(np.uint8)
+    arr[..., 0] = np.clip(12.0 + 8.0 * (1.0 - lat_frac), 0, 255).astype(np.uint8)
+    arr[..., 1] = np.clip(48.0 + 28.0 * (1.0 - lat_frac), 0, 255).astype(np.uint8)
+    arr[..., 2] = np.clip(92.0 + 42.0 * (1.0 - lat_frac), 0, 255).astype(np.uint8)
     img = Image.fromarray(arr, mode="RGB")
     dr = ImageDraw.Draw(img)
+    for lon in range(-150, 180, 30):
+        x = (lon + 180.0) / 360.0 * w
+        dr.line([(x, 0), (x, h)], fill=(30, 76, 118), width=1)
+    for lat in range(-60, 90, 30):
+        y = (90.0 - lat) / 180.0 * h
+        dr.line([(0, y), (w, y)], fill=(30, 76, 118), width=1)
     for poly in _FALLBACK_LAND_POLYGONS:
         xy = [
             ((lon + 180.0) / 360.0 * w, (90.0 - lat) / 180.0 * h) for lon, lat in poly
         ]
-        dr.polygon(xy, fill=(24, 66, 74), outline=(74, 156, 188))
-    for lon in range(-150, 180, 30):
-        x = (lon + 180.0) / 360.0 * w
-        dr.line([(x, 0), (x, h)], fill=(20, 48, 76), width=1)
-    for lat in range(-60, 90, 30):
-        y = (90.0 - lat) / 180.0 * h
-        dr.line([(0, y), (w, y)], fill=(20, 48, 76), width=1)
+        dr.polygon(xy, fill=(44, 114, 122), outline=(104, 214, 245))
     buf = io.BytesIO()
-    img.save(buf, format="JPEG", quality=84, optimize=True)
+    img.save(buf, format="JPEG", quality=86, optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("ascii")
     return f"data:image/jpeg;base64,{b64}"
 
@@ -1308,6 +1345,7 @@ def build_live_tracker_html(traj: dict[str, Any], tex_uri: str) -> str:
     """Build self-contained zero-flicker 2D Canvas + 3D WebGL real-time tracker HTML."""
     traj_json = json.dumps(traj, separators=(",", ":"))
     tex_json = json.dumps(tex_uri)
+    land_json = json.dumps(_FALLBACK_LAND_POLYGONS, separators=(",", ":"))
 
     return (
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
@@ -1315,7 +1353,20 @@ def build_live_tracker_html(traj: dict[str, Any], tex_uri: str) -> str:
         "*{box-sizing:border-box;margin:0;padding:0;}"
         "html,body{width:100%;height:100%;background:#060d1b;color:#f1f5f9;"
         "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;overflow:hidden;}"
-        ".wrap{display:flex;gap:10px;width:100%;height:444px;padding:2px;}"
+        ".bar{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;"
+        "padding:6px 12px;margin:0 2px 8px 2px;border-radius:10px;"
+        "background:linear-gradient(180deg,rgba(14,28,52,0.96),rgba(8,17,34,0.96));"
+        "border:1px solid #1e3a5f;font-size:11.5px;}"
+        ".bname{display:flex;align-items:center;gap:7px;font-weight:800;color:#ffffff;letter-spacing:0.03em;}"
+        ".dot{width:8px;height:8px;border-radius:50%;background:#22c55e;"
+        "box-shadow:0 0 8px #22c55e;animation:pulse 1.5s infinite;flex-shrink:0;}"
+        "@keyframes pulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:0.45;transform:scale(0.85);}}"
+        ".bstats{display:flex;align-items:center;gap:14px;flex-wrap:wrap;}"
+        ".st{display:flex;align-items:baseline;gap:4px;}"
+        ".sk{font-size:9.5px;color:#94a3b8;font-weight:700;letter-spacing:0.05em;}"
+        ".sv{font-size:11.5px;color:#e2e8f0;font-weight:700;font-variant-numeric:tabular-nums;}"
+        ".smod{color:#38bdf8;font-size:10.5px;font-weight:700;}"
+        ".wrap{display:flex;gap:10px;width:100%;height:426px;padding:0 2px;}"
         ".card{position:relative;border-radius:12px;overflow:hidden;background:#071426;"
         "border:1px solid #1e3a5f;box-shadow:0 8px 24px rgba(0,0,0,0.45);}"
         ".c2d{flex:1.28;min-width:0;}"
@@ -1323,61 +1374,64 @@ def build_live_tracker_html(traj: dict[str, Any], tex_uri: str) -> str:
         ".c3d:active{cursor:grabbing;}"
         "canvas{display:block;width:100%;height:100%;}"
         ".ov{position:absolute;inset:0;pointer-events:none;}"
-        ".hdr{position:absolute;top:10px;left:12px;display:flex;align-items:center;gap:7px;"
-        "padding:4px 10px;border-radius:999px;background:rgba(6,13,27,0.78);"
-        "border:1px solid rgba(56,189,248,0.35);font-size:11px;font-weight:700;letter-spacing:0.06em;}"
-        ".dot{width:7px;height:7px;border-radius:50%;background:#22c55e;"
-        "box-shadow:0 0 8px #22c55e;animation:pulse 1.5s infinite;}"
-        "@keyframes pulse{0%,100%{opacity:1;transform:scale(1);}50%{opacity:0.45;transform:scale(0.85);}}"
-        ".hud{position:absolute;top:10px;right:10px;width:178px;padding:9px 11px;"
-        "border-radius:10px;background:rgba(7,18,36,0.84);backdrop-filter:blur(6px);"
-        "border:1px solid rgba(56,189,248,0.28);}"
-        ".hname{font-size:12px;font-weight:800;color:#ffffff;letter-spacing:0.03em;"
-        "white-space:nowrap;overflow:hidden;text-overflow:ellipsis;margin-bottom:5px;}"
-        ".hrow{display:flex;justify-content:space-between;font-size:10.5px;line-height:1.58;}"
-        ".hk{color:#94a3b8;font-weight:600;letter-spacing:0.04em;}"
-        ".hv{color:#e2e8f0;font-variant-numeric:tabular-nums;font-weight:700;}"
-        ".hutc{margin-top:5px;padding-top:4px;border-top:1px solid rgba(148,163,184,0.18);"
-        "display:flex;justify-content:space-between;font-size:10px;color:#38bdf8;font-weight:700;}"
-        ".hint{position:absolute;bottom:8px;left:10px;font-size:10px;color:rgba(203,213,225,0.68);"
-        "background:rgba(6,13,27,0.55);padding:2px 7px;border-radius:6px;}"
+        ".hdr{position:absolute;top:10px;left:12px;display:flex;align-items:center;gap:6px;"
+        "padding:3px 9px;border-radius:999px;background:rgba(6,13,27,0.78);"
+        "border:1px solid rgba(56,189,248,0.35);font-size:10.5px;font-weight:700;letter-spacing:0.06em;}"
+        ".vbtns{position:absolute;top:10px;right:10px;display:flex;gap:4px;z-index:4;}"
+        ".vb{padding:3px 9px;border-radius:999px;border:1px solid rgba(56,189,248,0.35);"
+        "background:rgba(6,13,27,0.78);color:#cbd5e1;font-size:10px;font-weight:700;cursor:pointer;}"
+        ".vb.on{background:#0284c7;color:#ffffff;border-color:#38bdf8;}"
+        ".hint{position:absolute;bottom:8px;left:10px;font-size:10px;color:rgba(203,213,225,0.74);"
+        "background:rgba(6,13,27,0.58);padding:2px 7px;border-radius:6px;}"
         ".warn{position:absolute;bottom:8px;right:10px;font-size:10px;color:#fbbf24;"
-        "background:rgba(6,13,27,0.82);padding:3px 8px;border-radius:6px;display:none;}"
+        "background:rgba(6,13,27,0.85);padding:3px 8px;border-radius:6px;display:none;}"
         "</style></head><body>"
+        "<div class='bar'>"
+        "  <div class='bname'><span class='dot'></span><span id='h_name'>--</span><span class='smod' id='h_mod'>--</span></div>"
+        "  <div class='bstats'>"
+        "    <span class='st'><span class='sk'>LAT</span><span class='sv' id='h_lat'>--</span></span>"
+        "    <span class='st'><span class='sk'>LON</span><span class='sv' id='h_lon'>--</span></span>"
+        "    <span class='st'><span class='sk'>ALT</span><span class='sv' id='h_alt'>--</span></span>"
+        "    <span class='st'><span class='sk'>VEL</span><span class='sv' id='h_vel'>--</span></span>"
+        "    <span class='st'><span class='sk'>PERIOD</span><span class='sv' id='h_per'>--</span></span>"
+        "    <span class='st'><span class='sk'>UTC</span><span class='sv' style='color:#38bdf8' id='h_utc'>--:--:--Z</span></span>"
+        "  </div>"
+        "</div>"
         "<div class='wrap'>"
         "  <div class='card c2d'>"
         "    <canvas id='cv2d'></canvas>"
         "    <div class='hdr'><span class='dot'></span><span>2D LIVE</span></div>"
-        "    <div class='hud'>"
-        "      <div class='hname' id='h_name'>--</div>"
-        "      <div class='hrow'><span class='hk'>LAT</span><span class='hv' id='h_lat'>--</span></div>"
-        "      <div class='hrow'><span class='hk'>LON</span><span class='hv' id='h_lon'>--</span></div>"
-        "      <div class='hrow'><span class='hk'>ALT</span><span class='hv' id='h_alt'>--</span></div>"
-        "      <div class='hrow'><span class='hk'>VEL</span><span class='hv' id='h_vel'>--</span></div>"
-        "      <div class='hrow'><span class='hk'>PERIOD</span><span class='hv' id='h_per'>--</span></div>"
-        "      <div class='hutc'><span id='h_mod'>--</span><span id='h_utc'>--:--:--Z</span></div>"
-        "    </div>"
-        "    <div class='warn' id='w_exp'>Window expired - click Refresh</div>"
+        "    <div class='warn' id='w_exp'>Window expired - click Refresh Live</div>"
         "  </div>"
         "  <div class='card c3d' id='box3d'>"
         "    <canvas id='gl3d'></canvas>"
         "    <canvas id='ov3d' class='ov'></canvas>"
         "    <div class='hdr'><span class='dot'></span><span>3D LIVE</span></div>"
+        "    <div class='vbtns'>"
+        "      <button class='vb on' id='btn_orb'>Orbit</button>"
+        "      <button class='vb' id='btn_glb'>Globe</button>"
+        "    </div>"
         "    <div class='hint'>Drag to rotate · Scroll to zoom</div>"
         "  </div>"
         "</div>"
         "<script>"
         "const TRAJ=" + traj_json + ";"
         "const TEX_URI=" + tex_json + ";"
-        "const RE=6378.137,F_W=1/298.257223563,E2=F_W*(2-F_W);"
+        "const LAND=" + land_json + ";"
+        "const RE=6378.137,F_W=1/298.257223563,E2=F_W*(2-F_W),OMEGA_E=7.292115e-5;"
         "const cv2=document.getElementById('cv2d'),ctx2=cv2.getContext('2d');"
         "const glc=document.getElementById('gl3d'),ov3=document.getElementById('ov3d'),ctx3=ov3.getContext('2d');"
         "document.getElementById('h_name').textContent=TRAJ.name;"
         "document.getElementById('h_per').textContent=TRAJ.period_min.toFixed(2)+' min';"
-        "document.getElementById('h_mod').textContent=TRAJ.model;"
-        "const img=new Image();let imgReady=false,texUploaded=false,glTex=null;"
-        "img.onload=()=>{imgReady=true;if(gl&&glTex){gl.bindTexture(gl.TEXTURE_2D,glTex);"
-        "gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);texUploaded=true;}};"
+        "document.getElementById('h_mod').textContent='('+TRAJ.model+')';"
+        "let gl=null,glOk=false,uR,uU,uF,uRad,uRes,uSun,uHasTex,uTex,glTex=null;"
+        "const img=new Image();let imgReady=false,texUploaded=false;"
+        "function uploadTex(){if(imgReady&&gl&&glOk&&glTex&&!texUploaded){"
+        "  gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,glTex);"
+        "  gl.pixelStorei(gl.UNPACK_FLIP_Y_WEBGL,false);"
+        "  gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);"
+        "  gl.uniform1i(uTex,0);texUploaded=true;}}"
+        "img.onload=()=>{imgReady=true;uploadTex();};"
         "img.src=TEX_URI;"
         "function ecefToGeo(x,y,z){"
         "  const lon=Math.atan2(y,x)*180/Math.PI,p=Math.hypot(x,y);"
@@ -1432,48 +1486,59 @@ def build_live_tracker_html(traj: dict[str, Any], tex_uri: str) -> str:
         "  }"
         "}"
         "window.addEventListener('resize',resizeAll);"
-        "const geos=TRAJ.pts.map(p=>({x:p[0],y:p[1],z:p[2],g:ecefToGeo(p[0],p[1],p[2])}));"
-        "const gl=glc.getContext('webgl',{alpha:false,antialias:true});let uR,uU,uF,uRad,uRes,uSun,uHasTex;"
+        "const geos=TRAJ.pts.map(p=>({g:ecefToGeo(p[0],p[1],p[2])}));"
+        "const ringBase=TRAJ.ring_pts||[];"
+        "try{gl=glc.getContext('webgl',{alpha:false,antialias:true});}catch(_e){gl=null;}"
         "if(gl){"
         "  const vs='attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';"
         "  const fs='precision highp float;uniform vec2 uRes;uniform float uRad;uniform vec3 uR,uU,uF,uSun;uniform sampler2D uTex;uniform float uHasTex;'"
         "    +'void main(){vec2 p=(gl_FragCoord.xy-0.5*uRes)/uRad;float r2=dot(p,p);'"
         "    +'vec3 bg=vec3(0.024,0.051,0.106);'"
-        "    +'if(r2>1.0){float d=sqrt(r2)-1.0;float halo=exp(-d*14.0)*0.48;vec3 col=mix(bg,vec3(0.18,0.68,0.98),halo);gl_FragColor=vec4(col,1.0);return;}'"
+        "    +'if(r2>1.0){float d=sqrt(r2)-1.0;float halo=exp(-d*12.0)*0.42;vec3 col=mix(bg,vec3(0.20,0.70,1.0),halo);gl_FragColor=vec4(col,1.0);return;}'"
         "    +'float sz=sqrt(max(0.0,1.0-r2));vec3 N=normalize(p.x*uR+p.y*uU+sz*uF);'"
         "    +'float lat=asin(clamp(N.z,-1.0,1.0));float lon=atan(N.y,N.x);'"
         "    +'vec2 uv=vec2(lon/6.283185307+0.5,0.5-lat/3.141592654);'"
-        "    +'vec3 tex=uHasTex>0.5?texture2D(uTex,uv).rgb:vec3(0.07,0.22,0.38);'"
-        "    +'float ndl=dot(N,uSun);float light=smoothstep(-0.18,0.28,ndl)*0.86+0.26;'"
-        "    +'float rim=pow(1.0-sz,3.0)*0.65;'"
-        "    +'vec3 col=tex*light+vec3(0.18,0.72,1.0)*rim;'"
-        "    +'gl_FragColor=vec4(col,1.0);}';"
-        "  function mk(t,s){const sh=gl.createShader(t);gl.shaderSource(sh,s);gl.compileShader(sh);return sh;}"
-        "  const pg=gl.createProgram();gl.attachShader(pg,mk(gl.VERTEX_SHADER,vs));gl.attachShader(pg,mk(gl.FRAGMENT_SHADER,fs));gl.linkProgram(pg);gl.useProgram(pg);"
-        "  const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);"
-        "  gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);"
-        "  const loc=gl.getAttribLocation(pg,'a');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);"
-        "  uR=gl.getUniformLocation(pg,'uR');uU=gl.getUniformLocation(pg,'uU');uF=gl.getUniformLocation(pg,'uF');"
-        "  uRad=gl.getUniformLocation(pg,'uRad');uRes=gl.getUniformLocation(pg,'uRes');uSun=gl.getUniformLocation(pg,'uSun');"
-        "  uHasTex=gl.getUniformLocation(pg,'uHasTex');"
-        "  glTex=gl.createTexture();gl.bindTexture(gl.TEXTURE_2D,glTex);"
-        "  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);"
-        "  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);"
-        "  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);"
-        "  gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);"
+        "    +'vec3 tex=uHasTex>0.5?texture2D(uTex,uv).rgb:vec3(0.09,0.28,0.48);'"
+        "    +'float ndl=dot(N,uSun);float light=smoothstep(-0.22,0.25,ndl)*0.44+0.62;'"
+        "    +'float rim=pow(1.0-sz,2.8)*0.55;'"
+        "    +'vec3 col=tex*light+vec3(0.22,0.74,1.0)*rim;'"
+        "    +'gl_FragColor=vec4(min(col,vec3(1.0)),1.0);}';"
+        "  function mk(t,s){const sh=gl.createShader(t);gl.shaderSource(sh,s);gl.compileShader(sh);return gl.getShaderParameter(sh,gl.COMPILE_STATUS)?sh:null;}"
+        "  const vsh=mk(gl.VERTEX_SHADER,vs),fsh=mk(gl.FRAGMENT_SHADER,fs);"
+        "  if(vsh&&fsh){"
+        "    const pg=gl.createProgram();gl.attachShader(pg,vsh);gl.attachShader(pg,fsh);gl.linkProgram(pg);"
+        "    if(gl.getProgramParameter(pg,gl.LINK_STATUS)){"
+        "      gl.useProgram(pg);glOk=true;"
+        "      const buf=gl.createBuffer();gl.bindBuffer(gl.ARRAY_BUFFER,buf);"
+        "      gl.bufferData(gl.ARRAY_BUFFER,new Float32Array([-1,-1,1,-1,-1,1,1,1]),gl.STATIC_DRAW);"
+        "      const loc=gl.getAttribLocation(pg,'a');gl.enableVertexAttribArray(loc);gl.vertexAttribPointer(loc,2,gl.FLOAT,false,0,0);"
+        "      uR=gl.getUniformLocation(pg,'uR');uU=gl.getUniformLocation(pg,'uU');uF=gl.getUniformLocation(pg,'uF');"
+        "      uRad=gl.getUniformLocation(pg,'uRad');uRes=gl.getUniformLocation(pg,'uRes');uSun=gl.getUniformLocation(pg,'uSun');"
+        "      uHasTex=gl.getUniformLocation(pg,'uHasTex');uTex=gl.getUniformLocation(pg,'uTex');"
+        "      glTex=gl.createTexture();gl.activeTexture(gl.TEXTURE0);gl.bindTexture(gl.TEXTURE_2D,glTex);"
+        "      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_S,gl.REPEAT);"
+        "      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_WRAP_T,gl.CLAMP_TO_EDGE);"
+        "      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR);"
+        "      gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MAG_FILTER,gl.LINEAR);"
+        "      uploadTex();"
+        "    }"
+        "  }"
         "}"
         "const initS=sampleAt(Date.now());"
         "const maxR=Math.max(1.12,TRAJ.max_r_re||1.12);"
-        "let camLat=initS.geo.lat*0.65,camLon=initS.geo.lon,zoom=1.0,dragging=false,lx=0,ly=0;"
+        "let camLat=initS.geo.lat*0.65,camLon=initS.geo.lon,zoom=1.0,viewMode='orbit',dragging=false,lx=0,ly=0;"
+        "const bOrb=document.getElementById('btn_orb'),bGlb=document.getElementById('btn_glb');"
+        "function setView(m){viewMode=m;zoom=1.0;bOrb.classList.toggle('on',m==='orbit');bGlb.classList.toggle('on',m==='globe');}"
+        "bOrb.onclick=()=>setView('orbit');bGlb.onclick=()=>setView('globe');"
         "const box3=document.getElementById('box3d');"
-        "box3.addEventListener('pointerdown',e=>{dragging=true;lx=e.clientX;ly=e.clientY;box3.setPointerCapture(e.pointerId);});"
+        "box3.addEventListener('pointerdown',e=>{if(e.target.tagName==='BUTTON')return;dragging=true;lx=e.clientX;ly=e.clientY;box3.setPointerCapture(e.pointerId);});"
         "box3.addEventListener('pointermove',e=>{if(!dragging)return;const dx=e.clientX-lx,dy=e.clientY-ly;lx=e.clientX;ly=e.clientY;"
         "  camLon-=dx*0.42;camLat=Math.max(-85,Math.min(85,camLat+dy*0.42));});"
         "box3.addEventListener('pointerup',()=>{dragging=false;});"
-        "box3.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(0.55,Math.min(6.0,zoom*(e.deltaY>0?0.90:1.11)));},{passive:false});"
+        "box3.addEventListener('wheel',e=>{e.preventDefault();zoom=Math.max(0.45,Math.min(6.0,zoom*(e.deltaY>0?0.90:1.11)));},{passive:false});"
         "function drawSatIcon(ctx,x,y,col){"
         "  ctx.save();ctx.translate(x,y);"
-        "  const g=ctx.createRadialGradient(0,0,2,0,0,18);g.addColorStop(0,'rgba(245,158,11,0.75)');g.addColorStop(1,'rgba(245,158,11,0)');"
+        "  const g=ctx.createRadialGradient(0,0,2,0,0,18);g.addColorStop(0,'rgba(245,158,11,0.78)');g.addColorStop(1,'rgba(245,158,11,0)');"
         "  ctx.fillStyle=g;ctx.beginPath();ctx.arc(0,0,18,0,Math.PI*2);ctx.fill();"
         "  ctx.rotate(-0.45);ctx.fillStyle='#38bdf8';ctx.strokeStyle='#e0f2fe';ctx.lineWidth=1;"
         "  ctx.fillRect(-13,-3.5,8,7);ctx.strokeRect(-13,-3.5,8,7);"
@@ -1484,10 +1549,10 @@ def build_live_tracker_html(traj: dict[str, Any], tex_uri: str) -> str:
         "function draw2D(ms,cur,sun){"
         "  const w=cv2.width,h=cv2.height,dpr=Math.min(window.devicePixelRatio||1,2);"
         "  ctx2.clearRect(0,0,w,h);"
-        "  if(imgReady){ctx2.drawImage(img,0,0,w,h);}else{ctx2.fillStyle='#071a30';ctx2.fillRect(0,0,w,h);}"
+        "  if(imgReady){ctx2.drawImage(img,0,0,w,h);}else{ctx2.fillStyle='#0c3058';ctx2.fillRect(0,0,w,h);}"
         "  const sLatR=sun.lat*Math.PI/180,sLonR=sun.lon*Math.PI/180;"
         "  const sx=Math.cos(sLatR)*Math.cos(sLonR),sy=Math.cos(sLatR)*Math.sin(sLonR),sz=Math.sin(sLatR);"
-        "  ctx2.save();ctx2.fillStyle='rgba(2,8,22,0.44)';ctx2.beginPath();"
+        "  ctx2.save();ctx2.fillStyle='rgba(2,8,22,0.34)';ctx2.beginPath();"
         "  const nightNorth=sun.lat<0;let first=true;"
         "  for(let px=0;px<=w;px+=Math.max(4,Math.round(w/120))){"
         "    const lo=((px/w)*360-180)*Math.PI/180;"
@@ -1501,23 +1566,24 @@ def build_live_tracker_html(traj: dict[str, Any], tex_uri: str) -> str:
         "  sg.addColorStop(0,'rgba(253,224,71,0.95)');sg.addColorStop(1,'rgba(253,224,71,0)');"
         "  ctx2.fillStyle=sg;ctx2.beginPath();ctx2.arc(sunX,sunY,14*dpr,0,Math.PI*2);ctx2.fill();"
         "  const fp=footprintPts(cur.geo.lat,cur.geo.lon,cur.geo.alt,72);"
-        "  ctx2.save();ctx2.strokeStyle='rgba(34,211,238,0.85)';ctx2.fillStyle='rgba(34,211,238,0.12)';ctx2.lineWidth=1.5*dpr;"
+        "  ctx2.save();ctx2.strokeStyle='rgba(34,211,238,0.88)';ctx2.fillStyle='rgba(34,211,238,0.12)';ctx2.lineWidth=1.5*dpr;"
         "  ctx2.beginPath();for(let k=0;k<fp.length;k++){const fx=(fp[k][1]+180)/360*w,fy=(90-fp[k][0])/180*h;"
         "    if(k===0||Math.abs(fp[k][1]-fp[k-1][1])>180)ctx2.moveTo(fx,fy);else ctx2.lineTo(fx,fy);}ctx2.stroke();ctx2.restore();"
         "  const curIdx=(ms-TRAJ.t0_ms)/TRAJ.step_ms;"
-        "  function strokeArc(i0,i1,col,dash){ctx2.save();ctx2.strokeStyle=col;ctx2.lineWidth=2.1*dpr;ctx2.setLineDash(dash);"
+        "  function strokeArc(i0,i1,col,dash){ctx2.save();ctx2.strokeStyle=col;ctx2.lineWidth=2.2*dpr;ctx2.setLineDash(dash);"
         "    ctx2.beginPath();let started=false;for(let k=Math.max(0,i0);k<=Math.min(geos.length-1,i1);k++){"
         "      const gx=(geos[k].g.lon+180)/360*w,gy=(90-geos[k].g.lat)/180*h;"
         "      if(!started||Math.abs(geos[k].g.lon-geos[k-1].g.lon)>180){ctx2.moveTo(gx,gy);started=true;}else ctx2.lineTo(gx,gy);}"
         "    ctx2.stroke();ctx2.restore();}"
         "  strokeArc(0,Math.floor(curIdx),'#38bdf8',[]);"
-        "  strokeArc(Math.floor(curIdx),geos.length-1,'rgba(125,211,252,0.82)',[6*dpr,5*dpr]);"
+        "  strokeArc(Math.floor(curIdx),geos.length-1,'rgba(125,211,252,0.88)',[6*dpr,5*dpr]);"
         "  const satX=(cur.geo.lon+180)/360*w,satY=(90-cur.geo.lat)/180*h;"
         "  drawSatIcon(ctx2,satX,satY,'#f59e0b');"
         "}"
         "function draw3D(ms,cur,sun){"
         "  const w=ov3.width,h=ov3.height,dpr=Math.min(window.devicePixelRatio||1,2);"
-        "  const baseScale=maxR>1.35?(0.41/maxR):0.37;"
+        "  const isOrbit=(viewMode==='orbit');"
+        "  const baseScale=(isOrbit&&maxR>1.35)?(0.42/maxR):0.36;"
         "  const rad=Math.min(w,h)*baseScale*zoom;"
         "  const cl=camLat*Math.PI/180,cn=camLon*Math.PI/180;"
         "  const R=[-Math.sin(cn),Math.cos(cn),0];"
@@ -1525,37 +1591,51 @@ def build_live_tracker_html(traj: dict[str, Any], tex_uri: str) -> str:
         "  const F=[Math.cos(cl)*Math.cos(cn),Math.cos(cl)*Math.sin(cn),Math.sin(cl)];"
         "  const sL=sun.lat*Math.PI/180,sN=sun.lon*Math.PI/180;"
         "  const sunV=[Math.cos(sL)*Math.cos(sN),Math.cos(sL)*Math.sin(sN),Math.sin(sL)];"
-        "  if(gl){"
-        "    if(imgReady&&glTex&&!texUploaded){gl.bindTexture(gl.TEXTURE_2D,glTex);gl.texImage2D(gl.TEXTURE_2D,0,gl.RGBA,gl.RGBA,gl.UNSIGNED_BYTE,img);texUploaded=true;}gl.viewport(0,0,glc.width,glc.height);"
+        "  if(gl&&glOk){"
+        "    uploadTex();gl.viewport(0,0,glc.width,glc.height);"
         "    gl.uniform2f(uRes,glc.width,glc.height);gl.uniform1f(uRad,rad);"
         "    gl.uniform3f(uR,R[0],R[1],R[2]);gl.uniform3f(uU,U[0],U[1],U[2]);gl.uniform3f(uF,F[0],F[1],F[2]);"
         "    gl.uniform3f(uSun,sunV[0],sunV[1],sunV[2]);gl.uniform1f(uHasTex,imgReady?1.0:0.0);"
         "    gl.drawArrays(gl.TRIANGLE_STRIP,0,4);"
         "  }"
         "  ctx3.clearRect(0,0,w,h);"
-        "  if(!gl){ctx3.fillStyle='#060d1b';ctx3.fillRect(0,0,w,h);ctx3.fillStyle='#0e3b68';"
-        "    ctx3.beginPath();ctx3.arc(w/2,h/2,rad,0,Math.PI*2);ctx3.fill();}"
         "  function proj(x,y,z){const px=x/RE,py=y/RE,pz=z/RE;"
         "    const sx=px*R[0]+py*R[1]+pz*R[2],sy=px*U[0]+py*U[1]+pz*U[2],sz=px*F[0]+py*F[1]+pz*F[2];"
         "    return{x:w/2+sx*rad,y:h/2-sy*rad,occ:(sz<0&&sx*sx+sy*sy<1.0),sz};}"
-        "  const curIdx=Math.floor((ms-TRAJ.t0_ms)/TRAJ.step_ms);"
-        "  const halfWin=Math.max(80,Math.round((TRAJ.period_min*30000)/TRAJ.step_ms));"
-        "  const iStart=Math.max(0,curIdx-halfWin),iEnd=Math.min(geos.length-1,curIdx+halfWin);"
-        "  function stroke3D(wantOcc,col,lw){ctx3.save();ctx3.strokeStyle=col;ctx3.lineWidth=lw*dpr;ctx3.beginPath();let act=false;"
-        "    for(let k=iStart;k<=iEnd;k++){const p=proj(geos[k].x,geos[k].y,geos[k].z);"
+        "  if(!glOk){"
+        "    ctx3.fillStyle='#060d1b';ctx3.fillRect(0,0,w,h);"
+        "    const eg=ctx3.createRadialGradient(w/2-rad*0.28,h/2-rad*0.28,rad*0.1,w/2,h/2,rad);"
+        "    eg.addColorStop(0,'#1b5c96');eg.addColorStop(1,'#092542');"
+        "    ctx3.fillStyle=eg;ctx3.beginPath();ctx3.arc(w/2,h/2,rad,0,Math.PI*2);ctx3.fill();"
+        "    ctx3.strokeStyle='rgba(104,214,245,0.75)';ctx3.lineWidth=1.1*dpr;"
+        "    for(const poly of LAND){ctx3.beginPath();let a=false;for(const pt of poly){"
+        "      const la=pt[1]*Math.PI/180,lo=pt[0]*Math.PI/180;"
+        "      const p=proj(RE*Math.cos(la)*Math.cos(lo),RE*Math.cos(la)*Math.sin(lo),RE*Math.sin(la));"
+        "      if(p.sz>=0){if(!a){ctx3.moveTo(p.x,p.y);a=true;}else ctx3.lineTo(p.x,p.y);}else a=false;}ctx3.stroke();}"
+        "  }"
+        "  ctx3.save();ctx3.strokeStyle='rgba(148,163,184,0.28)';ctx3.lineWidth=1.0*dpr;ctx3.beginPath();let eAct=false;"
+        "  for(let deg=0;deg<=360;deg+=6){const a=deg*Math.PI/180,p=proj(RE*1.003*Math.cos(a),RE*1.003*Math.sin(a),0);"
+        "    if(p.sz>=0){if(!eAct){ctx3.moveTo(p.x,p.y);eAct=true;}else ctx3.lineTo(p.x,p.y);}else eAct=false;}ctx3.stroke();ctx3.restore();"
+        "  const dTh=OMEGA_E*((ms-(TRAJ.center_ms||TRAJ.t0_ms))/1000),cT=Math.cos(dTh),sT=Math.sin(dTh);"
+        "  const ringWorld=ringBase.map(q=>[cT*q[0]+sT*q[1],-sT*q[0]+cT*q[1],q[2]]);"
+        "  function strokeRing(wantOcc,col,lw){ctx3.save();ctx3.strokeStyle=col;ctx3.lineWidth=lw*dpr;ctx3.beginPath();let act=false;"
+        "    for(let k=0;k<ringWorld.length;k++){const p=proj(ringWorld[k][0],ringWorld[k][1],ringWorld[k][2]);"
         "      if(p.occ===wantOcc){if(!act){ctx3.moveTo(p.x,p.y);act=true;}else ctx3.lineTo(p.x,p.y);}else{act=false;}}"
         "    ctx3.stroke();ctx3.restore();}"
-        "  stroke3D(true,'rgba(56,189,248,0.22)',1.5);"
-        "  stroke3D(false,'#38bdf8',2.4);"
+        "  strokeRing(true,'rgba(56,189,248,0.26)',1.5);"
+        "  strokeRing(false,'#38bdf8',2.4);"
         "  const fp=footprintPts(cur.geo.lat,cur.geo.lon,cur.geo.alt,64);"
-        "  ctx3.save();ctx3.strokeStyle='rgba(34,211,238,0.85)';ctx3.lineWidth=1.5*dpr;ctx3.beginPath();let fAct=false;"
+        "  const isHigh=cur.geo.alt>3000;"
+        "  ctx3.save();ctx3.strokeStyle=isHigh?'rgba(34,211,238,0.45)':'rgba(34,211,238,0.88)';"
+        "  ctx3.lineWidth=(isHigh?1.1:1.5)*dpr;ctx3.setLineDash(isHigh?[4*dpr,4*dpr]:[]);ctx3.beginPath();let fAct=false;"
         "  for(let k=0;k<fp.length;k++){const la=fp[k][0]*Math.PI/180,lo=fp[k][1]*Math.PI/180;"
         "    const p=proj(RE*1.006*Math.cos(la)*Math.cos(lo),RE*1.006*Math.cos(la)*Math.sin(lo),RE*1.006*Math.sin(la));"
         "    if(!p.occ){if(!fAct){ctx3.moveTo(p.x,p.y);fAct=true;}else ctx3.lineTo(p.x,p.y);}else fAct=false;}"
         "  ctx3.stroke();ctx3.restore();"
         "  const rMag=Math.hypot(cur.x,cur.y,cur.z),nad=proj(cur.x*RE/rMag,cur.y*RE/rMag,cur.z*RE/rMag),sat=proj(cur.x,cur.y,cur.z);"
-        "  if(!sat.occ){ctx3.save();ctx3.strokeStyle='rgba(245,158,11,0.85)';ctx3.lineWidth=1.8*dpr;ctx3.setLineDash([3*dpr,3*dpr]);"
+        "  if(!sat.occ){ctx3.save();ctx3.strokeStyle='rgba(245,158,11,0.88)';ctx3.lineWidth=1.8*dpr;ctx3.setLineDash([3*dpr,3*dpr]);"
         "    ctx3.beginPath();ctx3.moveTo(nad.x,nad.y);ctx3.lineTo(sat.x,sat.y);ctx3.stroke();ctx3.restore();"
+        "    ctx3.fillStyle='#fbbf24';ctx3.beginPath();ctx3.arc(nad.x,nad.y,2.8*dpr,0,Math.PI*2);ctx3.fill();"
         "    drawSatIcon(ctx3,sat.x,sat.y,'#f59e0b');}"
         "  else{ctx3.save();ctx3.globalAlpha=0.35;drawSatIcon(ctx3,sat.x,sat.y,'#f59e0b');ctx3.restore();}"
         "}"
@@ -1654,4 +1734,4 @@ def render_live_tracker_panel() -> None:
         traj = cached["traj"]
 
     html_doc = build_live_tracker_html(traj, _load_earth_texture_data_uri())
-    components.html(html_doc, height=452, scrolling=False)
+    components.html(html_doc, height=478, scrolling=False)

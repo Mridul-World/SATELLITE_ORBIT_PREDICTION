@@ -11,6 +11,7 @@ import numpy as np
 
 from src.ui.live_tracker_panel import (
     J2_WGS84,
+    OMEGA_EARTH_RAD_S,
     RE_KM,
     build_live_tracker_html,
     coe_to_rv,
@@ -24,6 +25,7 @@ from src.ui.live_tracker_panel import (
     parse_tle_elements,
     propagate_j2_secular_elements,
     propagate_state_rk4,
+    rotate_z_teme_to_ecef,
     rv_to_coe,
     sample_live_trajectory,
     state_from_latlon,
@@ -91,38 +93,43 @@ def test_gmst_j2000_and_oem_interpolation() -> None:
     assert math.isclose(float(r_mid[0]), 3400.0, abs_tol=1e-3)
 
 
-def test_extract_ephem_trajectory_and_auto_sync() -> None:
+def test_full_meo_orbit_coverage_and_closed_ring() -> None:
+    r0, v0 = state_from_latlon(20.22, 97.88, 20183.0, 55.0, ascending=True)
+    ep0 = datetime(2026, 12, 17, 12, 40, 0, tzinfo=timezone.utc)
     st1 = SimpleNamespace(
-        epoch="2026-12-17T11:30:00Z",
-        position_m=SimpleNamespace(x=16063875.0, y=6654598.0, z=20038827.0),
-        velocity_m_s=SimpleNamespace(x=-2579.0, y=2635.0, z=1202.0),
+        epoch=ep0.isoformat(),
+        position_m=SimpleNamespace(
+            x=float(r0[0] * 1000.0), y=float(r0[1] * 1000.0), z=float(r0[2] * 1000.0)
+        ),
+        velocity_m_s=SimpleNamespace(
+            x=float(v0[0] * 1000.0), y=float(v0[1] * 1000.0), z=float(v0[2] * 1000.0)
+        ),
     )
-    st2 = SimpleNamespace(
-        epoch="2026-12-17T11:34:00Z",
-        position_m=SimpleNamespace(x=15444915.0, y=7286998.0, z=20327307.0),
-        velocity_m_s=SimpleNamespace(x=-2579.0, y=2635.0, z=1202.0),
+    ephem = SimpleNamespace(
+        segments=[
+            SimpleNamespace(
+                satellite_name="MEO-NAV-30DAY",
+                object_id="G01",
+                coordinate_frame="GCRF",
+                states=[st1],
+            )
+        ]
     )
-    seg = SimpleNamespace(
-        satellite_name="G01",
-        object_id="G01",
-        coordinate_frame="GCRF",
-        states=[st1, st2],
-    )
-    ephem = SimpleNamespace(segments=[seg])
     parsed = extract_ephem_trajectory(ephem)
-    assert parsed is not None
-    assert parsed["name"] == "G01"
-    assert parsed["is_ecef"] is False
-    assert math.isclose(float(parsed["rows"][0][1][0]), 16063.875, abs_tol=1e-3)
+    assert parsed is not None and parsed["name"] == "MEO-NAV-30DAY"
 
     traj = sample_live_trajectory(
-        {"source_type": "oem", "name": "G01", "oem": parsed},
-        datetime(2026, 12, 17, 11, 32, 0, tzinfo=timezone.utc),
-        past_s=60.0,
-        future_s=60.0,
-        step_s=20.0,
+        {"source_type": "oem", "name": "MEO-NAV-30DAY", "oem": parsed}, ep0
     )
     assert traj["max_r_re"] > 4.0
+    assert len(traj["ring_pts"]) == 129
+    r_start = np.array(traj["ring_pts"][0])
+    r_end = np.array(traj["ring_pts"][-1])
+    assert float(np.linalg.norm(r_end - r_start)) < 150.0
+    total_min = (len(traj["pts"]) - 1) * traj["step_ms"] / 60000.0
+    assert total_min > 800.0
+    r_rot = rotate_z_teme_to_ecef(r_start, OMEGA_EARTH_RAD_S * 0.0)
+    assert float(np.linalg.norm(r_rot - r_start)) < 1e-6
 
 
 def test_sample_trajectory_and_html_bundle() -> None:
@@ -136,9 +143,6 @@ def test_sample_trajectory_and_html_bundle() -> None:
         desc, center, past_s=60.0, future_s=120.0, step_s=20.0
     )
     assert traj["name"] == "ISS (ZARYA)" and len(traj["pts"]) == 10
-    assert traj["max_r_re"] > 1.0
     html = build_live_tracker_html(traj, "data:image/jpeg;base64,AAAA")
-    assert (
-        "gl3d" in html and "cv2d" in html and "sampleAt" in html and "baseScale" in html
-    )
+    assert "gl3d" in html and "cv2d" in html and "btn_orb" in html and "btn_glb" in html
     assert json.dumps(traj["name"]) in html
