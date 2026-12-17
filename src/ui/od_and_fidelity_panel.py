@@ -23,6 +23,7 @@ from src.orbit.orbit_determination import (
     run_batch_ls_orbit_determination,
 )
 from src.propagation import numerical_propagator as num_mod
+from src.ui.sidebar_brand import render_sidebar_brand_header
 
 MU_EARTH = 3.986004418e14
 RE_WGS84 = 6378137.0
@@ -46,10 +47,7 @@ LIVE_SATELLITE_CATALOG: dict[str, int] = {
 def apply_high_accuracy_hook() -> None:
     """Enable sidebar fidelity toggle and upgrade OrekitPropagatorConfig when active."""
     with st.sidebar:
-        st.markdown(
-            '<style>section[data-testid="stSidebar"] div[data-testid="stSidebarUserContent"]{padding-top:0.6rem !important;}</style><div style="display:flex;align-items:center;gap:13px;padding:2px 2px 10px 2px;"><div style="width:44px;height:44px;min-width:44px;border-radius:11px;background:#0b1426;border:1px solid #243b55;display:flex;align-items:center;justify-content:center;"><svg width="26" height="26" viewBox="0 0 26 26" fill="none" xmlns="http://www.w3.org/2000/svg"><circle cx="13" cy="13" r="6.8" stroke="#e2e8f0" stroke-width="1.5"/><ellipse cx="13" cy="13" rx="11.2" ry="4.3" transform="rotate(-38 13 13)" stroke="#38bdf8" stroke-width="1.6"/><circle cx="8.4" cy="17.2" r="1.9" fill="#38bdf8"/></svg></div><div style="line-height:1.25;"><div style="font-size:13.5px;font-weight:700;color:#f8fafc;letter-spacing:0.04em;">FLIGHT DYNAMICS SUITE</div><div style="font-size:10.5px;font-weight:600;color:#38bdf8;letter-spacing:0.09em;margin-top:2px;">OREKIT JVM &middot; IERS 2010</div><div style="font-size:10.5px;color:#94a3b8;margin-top:3px;display:flex;align-items:center;gap:6px;"><span style="display:inline-block;width:7px;height:7px;border-radius:50%;background:#22c55e;"></span><span>GCRF &middot; ITRF &middot; ECOM2 &middot; SGP4</span></div></div></div>',
-            unsafe_allow_html=True,
-        )
+        render_sidebar_brand_header(via_sidebar_attr=False)
         st.divider()
         st.subheader("Research-Grade Physics Preset")
         ultra = st.toggle(
