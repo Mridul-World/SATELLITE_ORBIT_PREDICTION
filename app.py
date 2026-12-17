@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from src.ui.auto_input_insert import render_auto_insert_button
 from src.ui.od_and_fidelity_panel import (
     apply_high_accuracy_hook,
     render_one_year_decay_section,
@@ -732,6 +733,70 @@ def _render_celestrak_tle_sidebar_widget() -> None:
                     st.success(f"Updated SW-Last5Years.txt & EOP-All.txt in {data_dir}")
                 except OSError as exc:
                     st.error(f"Space weather / EOP download failed: {exc}")
+    render_auto_insert_button(
+        {
+            "drag_area_m2": {"key": "auto_drag_area_m2_widget", "options": []},
+            "drag_cd": {"key": "auto_drag_cd_widget", "options": []},
+            "enable_drag": {"key": "auto_enable_drag_widget", "options": []},
+            "enable_moon_gravity": {
+                "key": "auto_enable_moon_gravity_widget",
+                "options": [],
+            },
+            "enable_relativity": {
+                "key": "auto_enable_relativity_widget",
+                "options": [],
+            },
+            "enable_solid_tides": {
+                "key": "auto_enable_solid_tides_widget",
+                "options": [],
+            },
+            "enable_srp": {"key": "auto_enable_srp_widget", "options": []},
+            "enable_sun_gravity": {
+                "key": "auto_enable_sun_gravity_widget",
+                "options": [],
+            },
+            "engine": {
+                "key": "auto_engine_widget",
+                "options": [
+                    "Orekit Numerical (Full Force Models)",
+                    "Orekit DSST (Semi-Analytical Mean/Osculating)",
+                    "Orekit Eckstein-Hechler (Analytical J2-J6)",
+                    "Orekit Brouwer-Lyddane (Analytical J2-J5 + M2 Drag)",
+                    "Orekit Keplerian (Analytical Two-Body)",
+                    "Orekit SGP4/SDP4 (Analytical TLE)",
+                    "Vallado C++ SGP4 (Reference TLE Benchmark)",
+                    "Satellite Operator (Multi-Format Window)",
+                ],
+            },
+            "mass_kg": {"key": "auto_mass_kg_widget", "options": []},
+            "oem_text": {"key": "sb_op_oem_raw", "options": []},
+            "omm_text": {"key": "sb_op_omm_raw", "options": []},
+            "output_frame": {"key": "auto_output_frame_widget", "options": ["TEME"]},
+            "preset": {"key": "_gs_preset_select", "options": []},
+            "space_weather_source": {
+                "key": "auto_space_weather_source_widget",
+                "options": [
+                    "CUSTOM_FLUX",
+                    "CSSI_DATA",
+                    "MSAFE_AVERAGE",
+                    "MSAFE_STRONG",
+                    "MSAFE_WEAK",
+                    "SW_LAST5YEARS",
+                ],
+            },
+            "srp_area_m2": {"key": "auto_srp_area_m2_widget", "options": []},
+            "tle_text": {"key": "auto_tle_text_widget", "options": []},
+        },
+        {
+            "non_tle": [
+                "live_orekit_oem_raw",
+                "live_orekit_state",
+                "live_orekit_omm_raw",
+            ],
+            "tle": ["_ct_last_tle"],
+        },
+        via_sidebar_attr=False,
+    )
 
 
 # [NASA_CELESTRAK_UI_END]
@@ -1321,6 +1386,7 @@ with st.sidebar:
         ENGINE_OPTIONS,
         index=def_eng,
         label_visibility="collapsed",
+        key="auto_engine_widget",
     )
     engine = render_sidebar_operator_solver_selector(engine)
     is_tle_engine = "SGP4" in engine
@@ -1460,7 +1526,10 @@ with st.sidebar:
 
         elif input_mode == "Manual TLE Paste":
             tle_text = st.text_area(
-                "Two-Line Element Set (TLE)", value=tle_default, height=110
+                "Two-Line Element Set (TLE)",
+                value=tle_default,
+                height=110,
+                key="auto_tle_text_widget",
             )
 
         else:
@@ -1498,7 +1567,9 @@ with st.sidebar:
 
         f_col1, f_col2 = st.columns(2)
         if engine.startswith("Vallado"):
-            output_frame = f_col1.selectbox("Output Frame", ["TEME"])
+            output_frame = f_col1.selectbox(
+                "Output Frame", ["TEME"], key="auto_output_frame_widget"
+            )
         else:
             output_frame = f_col1.selectbox(
                 "Output Frame",
@@ -1625,7 +1696,9 @@ with st.sidebar:
                 )
                 if engine.startswith("Orekit Numerical"):
                     enable_solid_tides = st.checkbox(
-                        "IERS Solid Earth Tides (Sun+Moon)", False
+                        "IERS Solid Earth Tides (Sun+Moon)",
+                        False,
+                        key="auto_enable_solid_tides_widget",
                     )
                     enable_ocean_tides = st.checkbox("FES2004 Ocean Tides", False)
                     ot1, ot2 = st.columns(2)
@@ -1635,7 +1708,9 @@ with st.sidebar:
             with st.expander(
                 "🌫️ Drag, Atmosphere & Space Weather (F10.7/Ap/Kp)", expanded=False
             ):
-                enable_drag = st.checkbox("Enable Atmospheric Drag", value=True)
+                enable_drag = st.checkbox(
+                    "Enable Atmospheric Drag", value=True, key="auto_enable_drag_widget"
+                )
                 atm_model = st.selectbox(
                     "Atmosphere Density Model",
                     ["nrlmsise00", "dtm2000", "harris_priester", "simple_exponential"],
@@ -1650,6 +1725,7 @@ with st.sidebar:
                         "MSAFE_WEAK",
                         "SW_LAST5YEARS",
                     ],
+                    key="auto_space_weather_source_widget",
                 )
                 sw1, sw2 = st.columns(2)
                 f107_daily = sw1.number_input("Daily F10.7 Flux", 50.0, 400.0, 150.0)
@@ -1671,26 +1747,42 @@ with st.sidebar:
                 "☀️ Spacecraft, Third-Body Planets, SRP, Albedo & GR", expanded=False
             ):
                 s1, s2, s3 = st.columns(3)
-                mass_kg = s1.number_input("Mass (kg)", 0.1, 1000000.0, 1200.0)
-                drag_area = s2.number_input("Drag Area (m²)", 0.0, 10000.0, 8.0)
-                drag_cd = s3.number_input("Drag Cd", 0.0, 10.0, 2.2)
+                mass_kg = s1.number_input(
+                    "Mass (kg)", 0.1, 1000000.0, 1200.0, key="auto_mass_kg_widget"
+                )
+                drag_area = s2.number_input(
+                    "Drag Area (m²)", 0.0, 10000.0, 8.0, key="auto_drag_area_m2_widget"
+                )
+                drag_cd = s3.number_input(
+                    "Drag Cd", 0.0, 10.0, 2.2, key="auto_drag_cd_widget"
+                )
                 r1, r2, r3 = st.columns(3)
-                srp_area = r1.number_input("SRP Area (m²)", 0.0, 10000.0, 12.0)
+                srp_area = r1.number_input(
+                    "SRP Area (m²)", 0.0, 10000.0, 12.0, key="auto_srp_area_m2_widget"
+                )
                 srp_cr = r2.number_input("SRP Cr", 0.0, 5.0, 1.3)
                 reentry_alt_km = r3.number_input(
                     "Re-entry Stop (km)", 0.0, 300.0, 105.0
                 )
 
                 b1, b2 = st.columns(2)
-                enable_sun = b1.checkbox("Sun Gravity", value=True)
-                enable_moon = b2.checkbox("Moon Gravity", value=True)
+                enable_sun = b1.checkbox(
+                    "Sun Gravity", value=True, key="auto_enable_sun_gravity_widget"
+                )
+                enable_moon = b2.checkbox(
+                    "Moon Gravity", value=True, key="auto_enable_moon_gravity_widget"
+                )
                 if engine.startswith("Orekit Numerical"):
                     p1, p2, p3 = st.columns(3)
                     enable_jupiter = p1.checkbox("Jupiter", value=False)
                     enable_venus = p2.checkbox("Venus", value=False)
                     enable_mars = p3.checkbox("Mars", value=False)
 
-                enable_srp = st.checkbox("Direct Solar Radiation Pressure (SRP)", True)
+                enable_srp = st.checkbox(
+                    "Direct Solar Radiation Pressure (SRP)",
+                    True,
+                    key="auto_enable_srp_widget",
+                )
                 if st.checkbox(
                     "ECOM2 Empirical SRP (D0 / Y0 / B0)",
                     value=False,
@@ -1724,7 +1816,11 @@ with st.sidebar:
                         "Knocke Earth Albedo & IR Radiation", False
                     )
                     albedo_res = st.number_input("Albedo Grid Res (°)", 2.0, 45.0, 10.0)
-                    enable_rel = st.checkbox("Post-Newtonian General Relativity", False)
+                    enable_rel = st.checkbox(
+                        "Post-Newtonian General Relativity",
+                        False,
+                        key="auto_enable_relativity_widget",
+                    )
 
             if engine.startswith("Orekit Numerical"):
                 with st.expander("🔥 Impulsive Delta-V Maneuver", expanded=False):
