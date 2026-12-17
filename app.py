@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from src.ui.auto_input_insert import render_auto_insert_button
+from src.ui.live_tracker_panel import render_live_tracker_panel
 from src.ui.od_and_fidelity_panel import (
     apply_high_accuracy_hook,
     render_one_year_decay_section,
@@ -2380,3 +2381,5 @@ if mission_objects:
 
 render_orbit_determination_section()
 render_one_year_decay_section()
+
+render_live_tracker_panel()
