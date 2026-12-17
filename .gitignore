@@ -12,3 +12,18 @@ logs/*
 data/uploads/*
 .env
 .DS_Store
+# Raw downloaded ephemeris & space weather caches
+data/sp3_30day/*.SP3*
+data/sp3_30day/*.sp3*
+data/space_weather/
+
+# Local GMAT & diagnostic scratch files
+/check_iss_eci.py
+/check_my_system_iss.py
+/check_vanguard.py
+/iss_15days.txt
+/iss_gmat_*.script
+/iss_gmat_*_out.txt
+/run_gmat_full_diag.py
+/run_gmat_vs_system.py
+/verify_final.py

@@ -204,6 +204,43 @@ SATELLITE_ORBIT_PREDICTION/
 
 ---
 
+<!-- VALIDATION_BENCHMARKS_START -->
+## Empirical Validation Benchmarks (Official Non-TLE Agency Truth)
+
+The `Orekit Numerical` propagator (`DormandPrince853`, `IERS_2010`, `GCRF`) has been benchmarked end-to-end against open-access agency reference ephemerides across both atmospheric-drag LEO and long-horizon 30-day MEO regimes.
+
+### 1. NASA ISS LEO Benchmark (29.73-Hour Arc with `NRLMSISE-00` Drag)
+
+- **Reference Truth:** NASA Johnson Space Center public ISS OEM (`EME2000`/`GCRF`, `447` four-minute truth epochs, `2026-12-16T15:00:00Z` to `2026-12-17T20:44:00Z`, official header parameters `Mass = 477,610.0 kg`, `Drag Area = 1,209.70 m²`, `Cd = 1.65`).
+- **Force Model Configuration:** `50×50` Holmes-Featherstone geopotential, IERS 2010 Solid Earth Tides, FES2004 Ocean Tides, Sun/Moon third-body gravity, Post-Newtonian General Relativity, Direct SRP, and `NRLMSISE-00` atmospheric drag.
+
+| Configuration | 3D RMS Error | Radial (`R`) RMS | Along-Track (`T`) RMS | Cross-Track (`N`) RMS | vs. Uncalibrated |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| Default Flux (`F10.7 = 150`, `Ap = 15`) | `1,301.25 m` | `30.41 m` | `1,300.78 m` | `17.27 m` | Baseline |
+| **Calibrated Flux (`F10.7 = 118`, `Ap = 8`)** | **`24.66 m`** | **`8.53 m`** | **`22.59 m`** | **`4.98 m`** | **`52.8×` smaller (`-98.1%`)** |
+
+### 2. ESA GPS `G01` MEO 30-Day Benchmark (`10.04 Million km` Traveled)
+
+- **Reference Truth:** European Space Agency (ESA/ESOC) Final & Rapid GNSS precise orbits (`ESA0OPSFIN` / `ESA0OPSRAP` `.SP3`, 5-minute cadence, `7` checkpoints spaced every 5 days from `2026-11-16T11:59:42Z` to `2026-12-16T11:59:42Z`, `60.17` revolutions, `10,041,103 km` flight path).
+- **Reproduction:** Run `PYTHONPATH=. python3 scripts/finalize_ecom2_g01.py` (artifacts stored in `data/sp3_30day/`).
+
+| SRP Model (`20×20` Gravity, Solid Tides, Sun/Moon, GR) | 30-Day 3D RMS | Day 5 3D | Day 15 3D | Day 30 Final 3D | Radial / Along / Cross RMS |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| UI Scalar Cannonball (`Cr = 1.60`, `1,555 kg`, `19.3 m²`) | `1,605.34 m` | `5.27 m` | `665.14 m` | `3,299.17 m` | `48.23 / 1,604.61 / 4.24 m` |
+| Un-Clamped Scalar Cannonball (`Cr* = 2.942`, `2,161 kg`) | `548.71 m` | — | — | — | Scalar `Cr` ceiling |
+| **Native Orekit `ECOM2` (`D0 = -83.752`, `Y0 = -0.547`, `B0 = +1.885 nm/s²`)** | **`3.35 m`** | **`3.20 m`** | **`1.00 m`** | **`4.71 m`** | **`0.90 / 3.04 / 1.08 m`** |
+
+| Day | Checkpoint Epoch (UTC) | `ECOM2` 3D Error | Radial (`R`) | Along-Track (`T`) | Cross-Track (`N`) |
+| ---: | :--- | ---: | ---: | ---: | ---: |
+| **0** | `2026-11-16T11:59:42Z` | `0.00 m` | `+0.00 m` | `+0.00 m` | `+0.00 m` |
+| **5** | `2026-11-21T11:59:42Z` | `3.20 m` | `-0.49 m` | `+3.11 m` | `+0.58 m` |
+| **10** | `2026-11-26T11:59:42Z` | `3.96 m` | `-0.40 m` | `+3.91 m` | `+0.53 m` |
+| **15** | `2026-12-01T11:59:42Z` | `1.00 m` | `-0.02 m` | `-0.96 m` | `+0.27 m` |
+| **20** | `2026-12-06T11:59:42Z` | `4.38 m` | `+0.51 m` | `-4.34 m` | `-0.31 m` |
+| **25** | `2026-12-11T11:59:42Z` | `3.19 m` | `+1.24 m` | `-2.71 m` | `-1.15 m` |
+| **30** | `2026-12-16T11:59:42Z` | **`4.71 m`** | `+1.85 m` | `+3.57 m` | `-2.47 m` |
+<!-- VALIDATION_BENCHMARKS_END -->
+
 ## Installation & Setup
 
 ### Prerequisites

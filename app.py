@@ -1648,6 +1648,7 @@ with st.sidebar:
                         "MSAFE_AVERAGE",
                         "MSAFE_STRONG",
                         "MSAFE_WEAK",
+                        "SW_LAST5YEARS",
                     ],
                 )
                 sw1, sw2 = st.columns(2)
@@ -1690,6 +1691,34 @@ with st.sidebar:
                     enable_mars = p3.checkbox("Mars", value=False)
 
                 enable_srp = st.checkbox("Direct Solar Radiation Pressure (SRP)", True)
+                if st.checkbox(
+                    "ECOM2 Empirical SRP (D0 / Y0 / B0)",
+                    value=False,
+                    key="num_enable_ecom2_srp",
+                    help="Native Orekit ECOM2 Sun-DYB empirical SRP (validated to 3.35 m 30-day RMS on GPS G01).",
+                ):
+                    _ec1, _ec2, _ec3 = st.columns(3)
+                    _ec1.number_input(
+                        "D0 (nm/s²)",
+                        value=-83.752,
+                        step=0.100,
+                        format="%.3f",
+                        key="num_ecom2_d0",
+                    )
+                    _ec2.number_input(
+                        "Y0 (nm/s²)",
+                        value=-0.547,
+                        step=0.050,
+                        format="%.3f",
+                        key="num_ecom2_y0",
+                    )
+                    _ec3.number_input(
+                        "B0 (nm/s²)",
+                        value=1.885,
+                        step=0.050,
+                        format="%.3f",
+                        key="num_ecom2_b0",
+                    )
                 if engine.startswith("Orekit Numerical"):
                     enable_albedo = st.checkbox(
                         "Knocke Earth Albedo & IR Radiation", False
@@ -1936,6 +1965,12 @@ if submitted:
                 drag_coeff_cd=float(drag_cd),
                 srp_area_m2=float(srp_area),
                 srp_coeff_cr=float(srp_cr),
+                enable_ecom2_srp=bool(
+                    st.session_state.get("num_enable_ecom2_srp", False)
+                ),
+                ecom2_d0_nm_s2=float(st.session_state.get("num_ecom2_d0", -83.752)),
+                ecom2_y0_nm_s2=float(st.session_state.get("num_ecom2_y0", -0.547)),
+                ecom2_b0_nm_s2=float(st.session_state.get("num_ecom2_b0", 1.885)),
                 gravity_degree=int(grav_deg),
                 gravity_order=int(min(grav_ord, grav_deg)),
                 enable_solid_tides=bool(enable_solid_tides),

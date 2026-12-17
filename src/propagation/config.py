@@ -77,6 +77,10 @@ class OrekitPropagatorConfig(BaseModel):
     drag_coeff_cd: float = Field(default=2.2, ge=0.0)
     srp_area_m2: float = Field(default=10.0, ge=0.0)
     srp_coeff_cr: float = Field(default=1.2, ge=0.0)
+    enable_ecom2_srp: bool = False
+    ecom2_d0_nm_s2: float = -83.752
+    ecom2_y0_nm_s2: float = -0.547
+    ecom2_b0_nm_s2: float = 1.885
 
     gravity_degree: int = Field(default=0, ge=0, le=360)
     gravity_order: int = Field(default=0, ge=0, le=360)
@@ -98,6 +102,7 @@ class OrekitPropagatorConfig(BaseModel):
         "MSAFE_AVERAGE",
         "MSAFE_STRONG",
         "MSAFE_WEAK",
+        "SW_LAST5YEARS",
     ] = "CUSTOM_FLUX"
     solar_f107_daily: float = Field(default=150.0, gt=0.0)
     solar_f107_mean: float = Field(default=150.0, gt=0.0)

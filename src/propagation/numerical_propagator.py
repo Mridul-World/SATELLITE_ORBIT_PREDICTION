@@ -479,6 +479,29 @@ def _attach_post_and_events(
     return cov_prov, events
 
 
+def _build_ecom2_force_model(cfg: object) -> object:
+    """Build native Orekit ECOM2 empirical SRP force model (D0, Y0, B0 in nm/s^2)."""
+    from org.orekit.bodies import CelestialBodyFactory
+    from org.orekit.forces.radiation import ECOM2
+    from org.orekit.utils import Constants
+
+    sun_body = CelestialBodyFactory.getSun()
+    r_eq = float(Constants.WGS84_EARTH_EQUATORIAL_RADIUS)
+    ecom = ECOM2(0, 0, 0.0, sun_body, r_eq)
+    targets = {
+        "D0": float(getattr(cfg, "ecom2_d0_nm_s2", -83.752)) * 1e-9,
+        "Y0": float(getattr(cfg, "ecom2_y0_nm_s2", -0.547)) * 1e-9,
+        "B0": float(getattr(cfg, "ecom2_b0_nm_s2", 1.885)) * 1e-9,
+    }
+    for drv in ecom.getParametersDrivers():
+        nm = str(drv.getName()).upper()
+        for key, val in targets.items():
+            if nm == key or nm.endswith((f" {key}", key)):
+                drv.setValue(val)
+                break
+    return ecom
+
+
 def propagate_orekit_numerical(
     satellite: SatelliteInput,
     duration_s: float,
@@ -678,11 +701,21 @@ def propagate_orekit_numerical(
         propagator.addForceModel(ThirdBodyAttraction(CelestialBodyFactory.getMars()))
         applied_forces.append("ThirdBodyAttraction(Mars)")
 
-    if (cfg.enable_srp or cfg.enable_knocke_albedo_ir) and cfg.srp_area_m2 > 0.0:
+    if cfg.enable_ecom2_srp:
+        propagator.addForceModel(_build_ecom2_force_model(cfg))
+        applied_forces.append(
+            f"ECOM2(D0={cfg.ecom2_d0_nm_s2:+.3f}, Y0={cfg.ecom2_y0_nm_s2:+.3f}, B0={cfg.ecom2_b0_nm_s2:+.3f} nm/s^2)"
+        )
+    elif (cfg.enable_srp or cfg.enable_knocke_albedo_ir) and cfg.srp_area_m2 > 0.0:
         rad_sc = IsotropicRadiationSingleCoefficient(
             float(cfg.srp_area_m2), float(cfg.srp_coeff_cr)
         )
-        if cfg.enable_srp and cfg.srp_coeff_cr > 0.0:
+        if cfg.enable_ecom2_srp:
+            propagator.addForceModel(_build_ecom2_force_model(cfg))
+            applied_forces.append(
+                f"ECOM2(D0={cfg.ecom2_d0_nm_s2:+.3f}, Y0={cfg.ecom2_y0_nm_s2:+.3f}, B0={cfg.ecom2_b0_nm_s2:+.3f} nm/s^2)"
+            )
+        elif cfg.enable_srp and cfg.srp_coeff_cr > 0.0:
             propagator.addForceModel(SolarRadiationPressure(sun, earth, rad_sc))
             applied_forces.append(
                 f"SolarRadiationPressure(Cr={cfg.srp_coeff_cr}, A={cfg.srp_area_m2}m2)"
@@ -982,7 +1015,12 @@ def propagate_orekit_dsst(
     if cfg.enable_moon_gravity:
         dsst.addForceModel(DSSTThirdBody(CelestialBodyFactory.getMoon(), mu))
         applied.append("DSSTThirdBody(Moon)")
-    if cfg.enable_srp and cfg.srp_area_m2 > 0.0 and cfg.srp_coeff_cr > 0.0:
+    if cfg.enable_ecom2_srp:
+        dsst.addForceModel(_build_ecom2_force_model(cfg))
+        applied.append(
+            f"ECOM2(D0={cfg.ecom2_d0_nm_s2:+.3f}, Y0={cfg.ecom2_y0_nm_s2:+.3f}, B0={cfg.ecom2_b0_nm_s2:+.3f} nm/s^2)"
+        )
+    elif cfg.enable_srp and cfg.srp_area_m2 > 0.0 and cfg.srp_coeff_cr > 0.0:
         dsst.addForceModel(
             DSSTSolarRadiationPressure(
                 float(cfg.srp_coeff_cr),

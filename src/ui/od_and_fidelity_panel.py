@@ -748,6 +748,10 @@ def _run_preset_propagation(preset: str, duration_days: float, step_s: float) ->
             gravity_order=12,
             enable_drag=False,
             enable_srp=True,
+            enable_ecom2_srp=bool(st.session_state.get("num_enable_ecom2_srp", False)),
+            ecom2_d0_nm_s2=float(st.session_state.get("num_ecom2_d0", -83.752)),
+            ecom2_y0_nm_s2=float(st.session_state.get("num_ecom2_y0", -0.547)),
+            ecom2_b0_nm_s2=float(st.session_state.get("num_ecom2_b0", 1.885)),
             srp_area_m2=20.0,
             mass_kg=2160.0,
             enable_sun_gravity=True,
@@ -773,6 +777,10 @@ def _run_preset_propagation(preset: str, duration_days: float, step_s: float) ->
             gravity_order=12,
             enable_drag=False,
             enable_srp=True,
+            enable_ecom2_srp=bool(st.session_state.get("num_enable_ecom2_srp", False)),
+            ecom2_d0_nm_s2=float(st.session_state.get("num_ecom2_d0", -83.752)),
+            ecom2_y0_nm_s2=float(st.session_state.get("num_ecom2_y0", -0.547)),
+            ecom2_b0_nm_s2=float(st.session_state.get("num_ecom2_b0", 1.885)),
             enable_sun_gravity=True,
             enable_moon_gravity=True,
         )
@@ -796,6 +804,10 @@ def _run_preset_propagation(preset: str, duration_days: float, step_s: float) ->
             enable_drag=True,
             atmosphere_model="nrlmsise00",
             enable_srp=True,
+            enable_ecom2_srp=bool(st.session_state.get("num_enable_ecom2_srp", False)),
+            ecom2_d0_nm_s2=float(st.session_state.get("num_ecom2_d0", -83.752)),
+            ecom2_y0_nm_s2=float(st.session_state.get("num_ecom2_y0", -0.547)),
+            ecom2_b0_nm_s2=float(st.session_state.get("num_ecom2_b0", 1.885)),
             enable_sun_gravity=True,
             enable_moon_gravity=True,
         )
@@ -1164,7 +1176,7 @@ def _render_live_multiformat_tab() -> None:
             fetch_clicked = st.button(
                 "🌐 Fetch Live State & Convert to GCRF",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
             )
 
             if fetch_clicked:
@@ -1263,7 +1275,7 @@ def _render_live_multiformat_tab() -> None:
             parse_clicked = st.button(
                 "Parse & Convert to 6-DOF GCRF State",
                 type="primary",
-                use_container_width=True,
+                width="stretch",
             )
             if parse_clicked:
                 try:
@@ -1340,7 +1352,7 @@ def _render_live_multiformat_tab() -> None:
         if st.button(
             "🚀 Propagate Live Satellite with Orekit Numerical (Full Force Models)",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         ):
             with st.spinner(
                 f"Propagating {sat_obj.satellite_name} for {num_days} day(s) via Orekit Numerical..."
@@ -1355,6 +1367,12 @@ def _render_live_multiformat_tab() -> None:
                     solar_f107_mean=float(sw["f107"]),
                     geomagnetic_ap=float(sw["ap"]),
                     enable_srp=True,
+                    enable_ecom2_srp=bool(
+                        st.session_state.get("num_enable_ecom2_srp", False)
+                    ),
+                    ecom2_d0_nm_s2=float(st.session_state.get("num_ecom2_d0", -83.752)),
+                    ecom2_y0_nm_s2=float(st.session_state.get("num_ecom2_y0", -0.547)),
+                    ecom2_b0_nm_s2=float(st.session_state.get("num_ecom2_b0", 1.885)),
                     enable_sun_gravity=True,
                     enable_moon_gravity=True,
                     enable_relativity=True,
@@ -1446,9 +1464,7 @@ def render_orbit_determination_section() -> None:
                 key="mv_step",
             )
         )
-        run_mv = c_btn.button(
-            "Generate Moving Orbit", type="primary", use_container_width=True
-        )
+        run_mv = c_btn.button("Generate Moving Orbit", type="primary", width="stretch")
 
         ephem = _find_active_ephemeris()
         if run_mv or (ephem is None and not preset_choice.startswith("Use Active")):
@@ -1490,11 +1506,11 @@ def render_orbit_determination_section() -> None:
 
         st.subheader("3D Auto-Scaled Moving Orbit Line (Click ▶ Play Moving Orbit)")
         fig_3d = _build_animated_3d_orbit_figure(df_track)
-        st.plotly_chart(fig_3d, use_container_width=True)
+        st.plotly_chart(fig_3d, width="stretch")
 
         st.subheader("2D World Sub-Satellite Moving Ground Track")
         fig_2d = _build_animated_ground_track_figure(df_track)
-        st.plotly_chart(fig_2d, use_container_width=True)
+        st.plotly_chart(fig_2d, width="stretch")
 
     with tab_csv:
         st.subheader(
@@ -1544,7 +1560,7 @@ def render_orbit_determination_section() -> None:
                 if region_filter
                 else df_gt
             )
-            st.dataframe(df_view, use_container_width=True, hide_index=True, height=460)
+            st.dataframe(df_view, width="stretch", hide_index=True, height=460)
 
     with tab_od:
         _render_od_tab_content()
@@ -1593,7 +1609,7 @@ def _render_od_tab_content() -> None:
                 key="od_custom_csv",
             )
         run_od = st.button(
-            "Run Batch Least-Squares OD", type="primary", use_container_width=True
+            "Run Batch Least-Squares OD", type="primary", width="stretch"
         )
 
     with col_out:
@@ -1673,6 +1689,18 @@ def _render_od_tab_content() -> None:
                         gravity_order=grav_deg,
                         enable_drag=True,
                         enable_srp=True,
+                        enable_ecom2_srp=bool(
+                            st.session_state.get("num_enable_ecom2_srp", False)
+                        ),
+                        ecom2_d0_nm_s2=float(
+                            st.session_state.get("num_ecom2_d0", -83.752)
+                        ),
+                        ecom2_y0_nm_s2=float(
+                            st.session_state.get("num_ecom2_y0", -0.547)
+                        ),
+                        ecom2_b0_nm_s2=float(
+                            st.session_state.get("num_ecom2_b0", 1.885)
+                        ),
                         enable_sun_gravity=True,
                         enable_moon_gravity=True,
                     )
@@ -1779,7 +1807,7 @@ def _render_od_tab_content() -> None:
                         "zaxis_title": "Z (km)",
                     },
                 )
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
 
                 summary_df = pd.DataFrame(
                     [
@@ -1795,7 +1823,7 @@ def _render_od_tab_content() -> None:
                         }
                     ]
                 )
-                st.dataframe(summary_df, use_container_width=True, hide_index=True)
+                st.dataframe(summary_df, width="stretch", hide_index=True)
                 st.download_button(
                     "Download OD Solution (JSON)",
                     data=json.dumps(od_res.__dict__, indent=2),
@@ -1943,7 +1971,7 @@ def _render_one_year_decay_tab_content() -> None:
         run_1yr = st.button(
             "Run 1-Year Space-Weather Forecast",
             type="primary",
-            use_container_width=True,
+            width="stretch",
         )
 
     with col_out:
@@ -2017,6 +2045,18 @@ def _render_one_year_decay_tab_content() -> None:
                         drag_coeff_cd=cd_val,
                         drag_area_m2=area_m2,
                         enable_srp=True,
+                        enable_ecom2_srp=bool(
+                            st.session_state.get("num_enable_ecom2_srp", False)
+                        ),
+                        ecom2_d0_nm_s2=float(
+                            st.session_state.get("num_ecom2_d0", -83.752)
+                        ),
+                        ecom2_y0_nm_s2=float(
+                            st.session_state.get("num_ecom2_y0", -0.547)
+                        ),
+                        ecom2_b0_nm_s2=float(
+                            st.session_state.get("num_ecom2_b0", 1.885)
+                        ),
                         enable_sun_gravity=True,
                         enable_moon_gravity=True,
                         dsst_propagation_type="MEAN",
@@ -2092,9 +2132,9 @@ def _render_one_year_decay_tab_content() -> None:
                 m3.metric("Moderate (F10.7=140)", kpi_texts[1])
                 m4.metric("Solar Max (F10.7=220)", kpi_texts[2])
 
-                st.plotly_chart(fig, use_container_width=True)
+                st.plotly_chart(fig, width="stretch")
                 df_summary = pd.DataFrame(summary_rows)
-                st.dataframe(df_summary, use_container_width=True, hide_index=True)
+                st.dataframe(df_summary, width="stretch", hide_index=True)
                 st.download_button(
                     "Download 1-Year Forecast (CSV)",
                     data=df_summary.to_csv(index=False),
