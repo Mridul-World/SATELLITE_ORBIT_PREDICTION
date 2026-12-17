@@ -757,6 +757,7 @@ def _render_celestrak_tle_sidebar_widget() -> None:
             },
             "engine": {
                 "key": "auto_engine_widget",
+                "labels": {},
                 "options": [
                     "Orekit Numerical (Full Force Models)",
                     "Orekit DSST (Semi-Analytical Mean/Osculating)",
@@ -771,8 +772,22 @@ def _render_celestrak_tle_sidebar_widget() -> None:
             "mass_kg": {"key": "auto_mass_kg_widget", "options": []},
             "oem_text": {"key": "sb_op_oem_raw", "options": []},
             "omm_text": {"key": "sb_op_omm_raw", "options": []},
-            "output_frame": {"key": "auto_output_frame_widget", "options": ["TEME"]},
-            "preset": {"key": "_gs_preset_select", "options": []},
+            "output_frame": {
+                "key": "auto_output_frame_widget",
+                "options": ["GCRF", "EME2000", "ITRF", "TEME", "TOD", "MOD"],
+            },
+            "preset": {
+                "key": "_ct_preset_select",
+                "options": [
+                    "ISS (ZARYA) \u2014 NORAD 25544",
+                    "CARTOSAT-3 (ISRO) \u2014 NORAD 44804",
+                    "CARTOSAT-2F (ISRO) \u2014 NORAD 43111",
+                    "NOAA-19 \u2014 NORAD 33591",
+                    "NOAA-20 (JPSS-1) \u2014 NORAD 43013",
+                    "STARLINK-1008 \u2014 NORAD 44714",
+                    "HUBBLE (HST) \u2014 NORAD 20580",
+                ],
+            },
             "space_weather_source": {
                 "key": "auto_space_weather_source_widget",
                 "options": [
