@@ -3,11 +3,9 @@
 from __future__ import annotations
 
 from src.ui.od_and_fidelity_panel import (
-    OPERATOR_EXTRA_MODES,
     apply_high_accuracy_hook,
     render_one_year_decay_section,
     render_orbit_determination_section,
-    render_sidebar_operator_input_block,
 )
 
 apply_high_accuracy_hook()
@@ -35,6 +33,10 @@ from src.propagation.numerical_propagator import (
     propagate_orekit_numerical,
 )
 from src.propagation.tle_propagator import propagate_tle, propagate_vallado_sgp4
+from src.ui.satellite_operator_window import (
+    OPERATOR_ENGINE_OPTION,
+    render_satellite_operator_window,
+)
 from src.utils.exporters import ephemeris_to_dataframe, export_ephemeris_oem
 from src.validation.ephemeris_validator import validate_ephemeris
 
@@ -1037,6 +1039,7 @@ ENGINE_OPTIONS = [
     "Orekit Keplerian (Analytical Two-Body)",
     "Orekit SGP4/SDP4 (Analytical TLE)",
     "Vallado C++ SGP4 (Reference TLE Benchmark)",
+    "Satellite Operator (Multi-Format Window)",
 ]
 
 PRESET_CATALOG: dict[str, dict[str, Any]] = {
@@ -1180,7 +1183,7 @@ with st.sidebar:
     preset_data = PRESET_CATALOG.get(preset_choice)
 
     st.markdown(
-        '<div class="section-tag">02 // PROPAGATION METHOD (7 ENGINES)</div>',
+        '<div class="section-tag">02 // PROPAGATION METHOD (7 ENGINES + OPERATOR)</div>',
         unsafe_allow_html=True,
     )
     def_eng = 5 if (preset_data and preset_data["mode"] == "tle") else 0
@@ -1211,11 +1214,6 @@ with st.sidebar:
                 "Manual Keplerian Elements",
                 "Manual TLE Paste",
                 "Upload Any File (.opm/.oem/.sp3/.tle/.csv/.xlsx/.json/.xml/.txt)",
-                "Keplerian Elements (6-DOF)",
-                "Equinoctial Elements (GEO/MEO)",
-                "Geodetic / Launch Injection (SECO)",
-                "CCSDS OMM (JSON / XML + Live NORAD)",
-                "CCSDS OEM Ephemeris",
             ],
             index=2 if is_tle_engine else 0,
             label_visibility="collapsed",
@@ -1277,32 +1275,19 @@ with st.sidebar:
 
         ALL_FRAMES = ["GCRF", "EME2000", "ITRF", "TEME", "TOD", "MOD"]
 
-        if input_mode in ("Manual Cartesian State", *OPERATOR_EXTRA_MODES):
-            if input_mode == "Manual Cartesian State":
-                sat_name = st.text_input("Satellite Name", value="SENTINEL-LEO")
-                c1, c2 = st.columns([1.8, 1.2])
-                epoch_str = c1.text_input("Epoch (UTC)", value="2026-12-15T00:00:00Z")
-                input_frame = c2.selectbox("Input Frame", ALL_FRAMES)
-                p1, p2, p3 = st.columns(3)
-                pos_x = p1.number_input("X (m)", value=6_978_137.0, format="%.2f")
-                pos_y = p2.number_input("Y (m)", value=0.0, format="%.2f")
-                pos_z = p3.number_input("Z (m)", value=0.0, format="%.2f")
-                v1, v2, v3 = st.columns(3)
-                vel_x = v1.number_input("VX (m/s)", value=0.0, format="%.3f")
-                vel_y = v2.number_input("VY (m/s)", value=-1_028.15, format="%.3f")
-                vel_z = v3.number_input("VZ (m/s)", value=7_488.35, format="%.3f")
-            else:
-                (
-                    sat_name,
-                    epoch_str,
-                    input_frame,
-                    pos_x,
-                    pos_y,
-                    pos_z,
-                    vel_x,
-                    vel_y,
-                    vel_z,
-                ) = render_sidebar_operator_input_block(input_mode)
+        if input_mode == "Manual Cartesian State":
+            sat_name = st.text_input("Satellite Name", value="SENTINEL-LEO")
+            c1, c2 = st.columns([1.8, 1.2])
+            epoch_str = c1.text_input("Epoch (UTC)", value="2026-12-15T00:00:00Z")
+            input_frame = c2.selectbox("Input Frame", ALL_FRAMES)
+            p1, p2, p3 = st.columns(3)
+            pos_x = p1.number_input("X (m)", value=6_978_137.0, format="%.2f")
+            pos_y = p2.number_input("Y (m)", value=0.0, format="%.2f")
+            pos_z = p3.number_input("Z (m)", value=0.0, format="%.2f")
+            v1, v2, v3 = st.columns(3)
+            vel_x = v1.number_input("VX (m/s)", value=0.0, format="%.3f")
+            vel_y = v2.number_input("VY (m/s)", value=-1_028.15, format="%.3f")
+            vel_z = v3.number_input("VZ (m/s)", value=7_488.35, format="%.3f")
 
         elif input_mode == "Manual Keplerian Elements":
             default_k_name = preset_data["name"] if preset_data else "KEPLER-SAT"
@@ -1652,6 +1637,10 @@ with st.sidebar:
     ):
         st.session_state["mission_objects"] = []
         st.rerun()
+
+if engine == OPERATOR_ENGINE_OPTION:
+    render_satellite_operator_window()
+    st.stop()
 
 st.markdown(
     '<div class="brand-banner">'
