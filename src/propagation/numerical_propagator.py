@@ -213,6 +213,23 @@ def _build_space_weather_provider(cfg: OrekitPropagatorConfig) -> Any:
     from org.orekit.time import AbsoluteDate
 
     src_key = cfg.space_weather_source.strip().upper()
+    if src_key in {"CSSI", "LIVE", "CELESTRAK", "SW_LAST5YEARS"}:
+        from pathlib import Path as _Path
+
+        from org.orekit.models.earth.atmosphere.data import CssiSpaceWeatherData
+
+        from src.propagation.space_weather_live import download_space_weather_files
+
+        _sw_path = _Path("data/space_weather/SW-Last5Years.txt")
+        if not _sw_path.exists():
+            download_space_weather_files(_sw_path.parent)
+        try:
+            from java.io import File
+            from org.orekit.data import DataSource
+
+            return CssiSpaceWeatherData(DataSource(File(str(_sw_path.resolve()))))
+        except (ImportError, TypeError, RuntimeError):
+            return CssiSpaceWeatherData(str(_sw_path.resolve()))
     if src_key == "CSSI_DATA":
         try:
             return CssiSpaceWeatherData(CssiSpaceWeatherData.DEFAULT_SUPPORTED_NAMES)

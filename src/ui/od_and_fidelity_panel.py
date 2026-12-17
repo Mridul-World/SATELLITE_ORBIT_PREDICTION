@@ -531,7 +531,9 @@ def classify_ground_destination(lat_deg: float, lon_deg: float) -> str:
         return "East & Southeast Asia"
     if -45.0 <= lat <= -10.0 and 110.0 <= lon <= 180.0:
         return "Australia / Oceania"
-    if 15.0 <= lat <= 66.5 and -168.0 <= lon <= -52.0:
+    if 15.0 <= lat <= 66.5 and (
+        -125.0 <= lon <= -60.0 or (lat >= 52.0 and -168.0 <= lon < -125.0)
+    ):
         return "North America"
     if -56.0 <= lat < 15.0 and -82.0 <= lon <= -34.0:
         return "South America"
@@ -540,6 +542,8 @@ def classify_ground_destination(lat_deg: float, lon_deg: float) -> str:
         return "Atlantic Ocean"
     if -60.0 <= lat < 5.0 and 20.0 <= lon <= 115.0:
         return "Indian Ocean"
+    if 13.5 <= lat <= 66.5 and -60.0 <= lon <= -10.0:
+        return "Atlantic Ocean"
     return "Pacific Ocean"
 
 
@@ -1466,7 +1470,11 @@ def render_orbit_determination_section() -> None:
                 )
 
         states = ephem.segments[0].states
-        sat_name = getattr(ephem, "satellite_name", "SATELLITE")
+        sat_name = (
+            (ephem.segments[0].satellite_name or ephem.segments[0].object_id)
+            if getattr(ephem, "segments", None)
+            else getattr(ephem, "satellite_name", None)
+        ) or "SATELLITE"
         df_track = _compute_ground_track_dataframe(states, sat_name)
         st.session_state["latest_ground_track_df"] = df_track
 

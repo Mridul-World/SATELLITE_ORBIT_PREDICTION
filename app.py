@@ -605,6 +605,134 @@ def _render_celestrak_tle_sidebar_widget() -> None:
             st.caption(f"Loaded **{fetched['name']}** ({fetched['status']})")
             st.code(fetched["tle_3le"], language="text")
 
+    with st.expander(
+        "Live Orekit Input Fetch (NASA OEM / CelesTrak OMM / Weather)",
+        expanded=False,
+    ):
+        fetch_mode = st.selectbox(
+            "Non-TLE Live Source",
+            [
+                "NASA ISS OEM (EME2000 State Vector)",
+                "CelesTrak OMM (JSON by NORAD ID)",
+                "CelesTrak OMM (XML by NORAD ID)",
+                "Space Weather (SW-Last5Years.txt) & EOP",
+            ],
+            key="orekit_live_fetch_mode",
+        )
+
+        if fetch_mode == "NASA ISS OEM (EME2000 State Vector)":
+            if st.button("Fetch Live NASA ISS OEM", key="btn_fetch_nasa_oem"):
+                import urllib.request
+
+                oem_url = (
+                    "https://nasa-public-data.s3.amazonaws.com/"
+                    "iss-coords/current/ISS_OEM/ISS.OEM_J2K_EPH.txt"
+                )
+                try:
+                    req = urllib.request.Request(
+                        oem_url, headers={"User-Agent": "OrbitConsole/1.0"}
+                    )
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        raw_oem = resp.read().decode("utf-8")
+                    first_vec = None
+                    meta = {}
+                    for line in raw_oem.splitlines():
+                        s = line.strip()
+                        if s.startswith("COMMENT ") and "=" in s:
+                            for tok in s.replace("COMMENT ", "").split():
+                                if "=" in tok:
+                                    k, v = tok.split("=", 1)
+                                    meta[k] = v
+                        elif (
+                            first_vec is None
+                            and len(s) > 20
+                            and s[:4].isdigit()
+                            and "T" in s[:15]
+                        ):
+                            first_vec = s.split()
+                    if not first_vec or len(first_vec) < 7:
+                        st.error("Fetched file had no valid OEM state vector row.")
+                    else:
+                        ep = first_vec[0]
+                        epoch_utc = ep if ep.endswith("Z") else ep + "Z"
+                        st.session_state["live_orekit_oem_raw"] = raw_oem
+                        st.session_state["live_orekit_state"] = {
+                            "name": "ISS",
+                            "epoch": epoch_utc,
+                            "frame": "GCRF",
+                            "x_m": float(first_vec[1]) * 1000.0,
+                            "y_m": float(first_vec[2]) * 1000.0,
+                            "z_m": float(first_vec[3]) * 1000.0,
+                            "vx_ms": float(first_vec[4]) * 1000.0,
+                            "vy_ms": float(first_vec[5]) * 1000.0,
+                            "vz_ms": float(first_vec[6]) * 1000.0,
+                            "mass_kg": float(meta.get("MASS", 477610.0)),
+                            "drag_area_m2": float(meta.get("DRAG_AREA", 1209.70)),
+                            "drag_cd": float(meta.get("DRAG_COEFF", 1.65)),
+                        }
+                        st.success(f"Loaded ISS OEM epoch {epoch_utc}")
+                        st.json(st.session_state["live_orekit_state"])
+                except (OSError, ValueError, UnicodeDecodeError) as exc:
+                    st.error(f"NASA OEM fetch failed: {exc}")
+
+        elif fetch_mode.startswith("CelesTrak OMM"):
+            catnr = st.text_input(
+                "NORAD Catalog Number (1-9 digits)",
+                value="25544",
+                key="omm_live_catnr",
+            )
+            fmt = "JSON" if "JSON" in fetch_mode else "XML"
+            if st.button(f"Fetch Live OMM ({fmt})", key="btn_fetch_live_omm"):
+                import urllib.request
+
+                cid = catnr.strip()
+                omm_url = (
+                    "https://celestrak.org/NORAD/elements/gp.php"
+                    f"?CATNR={cid}&FORMAT={fmt}"
+                )
+                try:
+                    req = urllib.request.Request(
+                        omm_url, headers={"User-Agent": "OrbitConsole/1.0"}
+                    )
+                    with urllib.request.urlopen(req, timeout=15) as resp:
+                        payload = resp.read().decode("utf-8").strip()
+                    if not payload or payload == "No GP data found":
+                        st.warning(f"No GP/OMM data found for CATNR={cid}.")
+                    else:
+                        st.session_state["live_orekit_omm_raw"] = payload
+                        st.success(f"Fetched OMM ({fmt}) for CATNR {cid}")
+                        lang = "json" if fmt == "JSON" else "xml"
+                        st.code(payload[:1200], language=lang)
+                except (OSError, UnicodeDecodeError) as exc:
+                    st.error(f"CelesTrak OMM fetch failed: {exc}")
+
+        else:
+            if st.button(
+                "Download SW-Last5Years.txt & EOP-All.txt",
+                key="btn_fetch_sw_eop",
+            ):
+                import pathlib
+                import urllib.request
+
+                data_dir = pathlib.Path("data/space_weather")
+                data_dir.mkdir(parents=True, exist_ok=True)
+                targets = {
+                    "SW-Last5Years.txt": (
+                        "https://celestrak.org/SpaceData/SW-Last5Years.txt"
+                    ),
+                    "EOP-All.txt": "https://celestrak.org/SpaceData/EOP-All.txt",
+                }
+                try:
+                    for fname, url in targets.items():
+                        req = urllib.request.Request(
+                            url, headers={"User-Agent": "OrbitConsole/1.0"}
+                        )
+                        with urllib.request.urlopen(req, timeout=20) as resp:
+                            (data_dir / fname).write_bytes(resp.read())
+                    st.success(f"Updated SW-Last5Years.txt & EOP-All.txt in {data_dir}")
+                except OSError as exc:
+                    st.error(f"Space weather / EOP download failed: {exc}")
+
 
 # [NASA_CELESTRAK_UI_END]
 
