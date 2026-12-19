@@ -61,16 +61,9 @@ fastapi
 uvicorn
 
 # Testing and code quality
-pytest
 pytest-cov
-ruff
-black
-mypy
 
 # Development tools
-jupyterlab
-ipykernel
-ipywidgets
 python-dotenv
 tqdm
 
