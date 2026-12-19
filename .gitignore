@@ -27,3 +27,5 @@ data/space_weather/
 /run_gmat_full_diag.py
 /run_gmat_vs_system.py
 /verify_final.py
+hs_err_pid*.log
+data/tle/live_*.tle
