@@ -52,6 +52,10 @@ st.set_page_config(
 
 
 # [NASA_EPOCH_HEADER_START]
+_IST_DELTA = timedelta(hours=5, minutes=30)
+_IST_TZ = timezone(_IST_DELTA)
+
+
 def _extract_ephemeris_tracks_from_state() -> list[tuple[str, list[Any], str]]:
     """Discover propagated ephemeris tracks and frame names in session_state."""
     found: list[tuple[str, list[Any], str]] = []
@@ -126,6 +130,20 @@ def _parse_iso_utc(epoch_str: str) -> datetime:
     return dt_val.astimezone(timezone.utc)
 
 
+def _parse_hms_tuple(time_str: str) -> tuple[int, int, int]:
+    parts = [p.strip() for p in str(time_str).strip().split(":")]
+    if len(parts) == 2:
+        parts.append("0")
+    if len(parts) != 3:
+        raise ValueError("Use HH:MM:SS")
+    hh = int(parts[0])
+    mm = int(parts[1])
+    ss = int(float(parts[2]))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+        raise ValueError("Time out of range")
+    return hh, mm, ss
+
+
 def _xyz_to_geodetic_lat_lon_alt(
     x_m: float,
     y_m: float,
@@ -133,7 +151,7 @@ def _xyz_to_geodetic_lat_lon_alt(
     dt_utc: datetime,
     frame_name: str,
 ) -> tuple[float, float, float]:
-    """Convert Cartesian state (ECI or ECEF) to WGS84 geodetic Lat, Lon, Alt."""
+    """Convert Cartesian state (GCRF/EME2000/TEME/TOD/MOD/ITRF) to WGS84 geodetic Lat, Lon, Alt."""
     frame_up = (frame_name or "GCRF").upper()
     is_fixed = any(k in frame_up for k in ("ITRF", "ECEF", "FIXED", "WGS"))
     if is_fixed:
@@ -142,6 +160,20 @@ def _xyz_to_geodetic_lat_lon_alt(
         jd = dt_utc.timestamp() / 86400.0 + 2440587.5
         d_ut1 = jd - 2451545.0
         t_cent = d_ut1 / 36525.0
+        px, py, pz = x_m, y_m, z_m
+        # Apply IAU-1976 precession J2000 -> MOD for GCRF/EME2000/ICRF inputs
+        if any(k in frame_up for k in ("GCRF", "EME2000", "J2000", "ICRF")):
+            arcsec = math.pi / (180.0 * 3600.0)
+            zeta = (2306.2181 * t_cent + 0.30188 * t_cent * t_cent + 0.017998 * t_cent**3) * arcsec
+            z_ang = (2306.2181 * t_cent + 1.09468 * t_cent * t_cent + 0.018203 * t_cent**3) * arcsec
+            theta_p = (2004.3109 * t_cent - 0.42665 * t_cent * t_cent - 0.041833 * t_cent**3) * arcsec
+            cz, sz = math.cos(-zeta), math.sin(-zeta)
+            x1, y1, z1 = cz * px + sz * py, -sz * px + cz * py, pz
+            cth, sth = math.cos(theta_p), math.sin(theta_p)
+            x2, y2, z2 = cth * x1 - sth * z1, y1, sth * x1 + cth * z1
+            cz2, sz2 = math.cos(-z_ang), math.sin(-z_ang)
+            px, py, pz = cz2 * x2 + sz2 * y2, -sz2 * x2 + cz2 * y2, z2
+
         gmst_deg = (
             280.46061837
             + 360.98564736629 * d_ut1
@@ -151,9 +183,9 @@ def _xyz_to_geodetic_lat_lon_alt(
         theta = math.radians(gmst_deg)
         c_t = math.cos(theta)
         s_t = math.sin(theta)
-        xe = x_m * c_t + y_m * s_t
-        ye = -x_m * s_t + y_m * c_t
-        ze = z_m
+        xe = px * c_t + py * s_t
+        ye = -px * s_t + py * c_t
+        ze = pz
 
     a = 6378137.0
     f = 1.0 / 298.257223563
@@ -235,12 +267,17 @@ def _interpolate_state_at(
         delta_hr = (t_start - target_dt).total_seconds() / 3600.0
         msg = (
             f"Target is {delta_hr:.2f} hr BEFORE start "
-            f"({t_start:%Y-%m-%d %H:%M:%S} UTC)."
+            f"({t_start + _IST_DELTA:%Y-%m-%d %H:%M:%S} IST / "
+            f"{t_start:%Y-%m-%d %H:%M:%S} UTC)."
         )
         return None, msg
     if target_dt > t_end:
         delta_hr = (target_dt - t_end).total_seconds() / 3600.0
-        msg = f"Target is {delta_hr:.2f} hr AFTER end ({t_end:%Y-%m-%d %H:%M:%S} UTC)."
+        msg = (
+            f"Target is {delta_hr:.2f} hr AFTER end "
+            f"({t_end + _IST_DELTA:%Y-%m-%d %H:%M:%S} IST / "
+            f"{t_end:%Y-%m-%d %H:%M:%S} UTC)."
+        )
         return None, msg
 
     lo = 0
@@ -296,23 +333,88 @@ def _inject_epoch_markers_into_globe_html(globe_html: str) -> str:
 
 
 def _render_interactive_epoch_header() -> None:
-    """Render Initial Point (T0) -> After-Epoch Position & Lat/Lon bar in header."""
+    """Render Initial Point (T0) -> After-Epoch Position & Lat/Lon bar (IST <-> UTC auto)."""
     tracks = _extract_ephemeris_tracks_from_state()
-    default_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    default_utc = datetime.now(timezone.utc).replace(microsecond=0)
     epochs_dt: list[datetime] = []
     active_states: list[Any] = []
     selected_label = "Standby"
     selected_frame = "GCRF"
 
+    st.session_state.setdefault("_epoch_hdr_tz", "IST (UTC+05:30)")
+    st.session_state.setdefault("_epoch_hdr_tz_prev", st.session_state["_epoch_hdr_tz"])
+
+    def _is_ist_mode(tz_label: str | None = None) -> bool:
+        val = (
+            tz_label
+            if tz_label is not None
+            else str(st.session_state.get("_epoch_hdr_tz", "IST (UTC+05:30)"))
+        )
+        return "IST" in val
+
+    def _utc_to_ui_dt(dt_utc_val: datetime, tz_label: str | None = None) -> datetime:
+        return (
+            dt_utc_val.astimezone(_IST_TZ)
+            if _is_ist_mode(tz_label)
+            else dt_utc_val.astimezone(timezone.utc)
+        )
+
+    def _ui_date_time_to_utc(
+        d_val: Any, t_str: str, tz_label: str | None = None
+    ) -> datetime:
+        hh, mm, ss = _parse_hms_tuple(t_str)
+        tz_obj = _IST_TZ if _is_ist_mode(tz_label) else timezone.utc
+        return datetime(
+            d_val.year, d_val.month, d_val.day, hh, mm, ss, tzinfo=tz_obj
+        ).astimezone(timezone.utc)
+
+    def _sync_ui_and_utc_from_utc_dt(dt_utc_val: datetime) -> None:
+        dt_u = dt_utc_val.astimezone(timezone.utc)
+        ui_dt = _utc_to_ui_dt(dt_u)
+        # Keep _epoch_hdr_date / _epoch_hdr_time strictly UTC for Ground-Track & Mission V2
+        st.session_state["_epoch_hdr_date"] = dt_u.date()
+        st.session_state["_epoch_hdr_time"] = dt_u.strftime("%H:%M:%S")
+        # Displayed widget keys reflect selected zone (IST or UTC)
+        st.session_state["_epoch_hdr_ui_date"] = ui_dt.date()
+        st.session_state["_epoch_hdr_ui_time"] = ui_dt.strftime("%H:%M:%S")
+
+    def _on_epoch_tz_change() -> None:
+        old_tz = str(st.session_state.get("_epoch_hdr_tz_prev", "IST (UTC+05:30)"))
+        new_tz = str(st.session_state.get("_epoch_hdr_tz", "IST (UTC+05:30)"))
+        if new_tz == old_tz:
+            return
+        try:
+            d_cur = st.session_state.get("_epoch_hdr_ui_date")
+            t_cur = st.session_state.get("_epoch_hdr_ui_time", "00:00:00")
+            utc_dt = _ui_date_time_to_utc(d_cur, t_cur, tz_label=old_tz)
+            st.session_state["_epoch_hdr_date"] = utc_dt.date()
+            st.session_state["_epoch_hdr_time"] = utc_dt.strftime("%H:%M:%S")
+            ui_new = _utc_to_ui_dt(utc_dt, tz_label=new_tz)
+            st.session_state["_epoch_hdr_ui_date"] = ui_new.date()
+            st.session_state["_epoch_hdr_ui_time"] = ui_new.strftime("%H:%M:%S")
+        except Exception:  # noqa: BLE001
+            pass
+        st.session_state["_epoch_hdr_tz_prev"] = new_tz
+
     with st.container(border=True):
-        c_title, c_date, c_time, c_track = st.columns([1.25, 1.15, 1.15, 1.45])
+        c_title, c_tz, c_date, c_time, c_track = st.columns([1.25, 0.9, 1.0, 1.0, 1.25])
         with c_title:
             st.markdown(
-                "**INITIAL POINT -> AFTER-EPOCH CHECK (UTC)**<br>"
+                "**INITIAL POINT -> AFTER-EPOCH CHECK**<br>"
                 "<span style='font-size:0.78rem;color:#94a3b8;'>"
-                "Compare T0 & After-Epoch position, Lat/Lon & 3D beacons</span>",
+                "Enter IST or UTC — auto-converts to UTC for Orekit</span>",
                 unsafe_allow_html=True,
             )
+
+        with c_tz:
+            active_tz = st.selectbox(
+                "Input Clock",
+                ["IST (UTC+05:30)", "UTC"],
+                key="_epoch_hdr_tz",
+                on_change=_on_epoch_tz_change,
+                help="Enter your local IST time — automatically converted to UTC for lookup, 2D ground track, and 3D beacons.",
+            )
+        is_ist = _is_ist_mode(active_tz)
 
         if tracks:
             track_names = [f"{i + 1}. {name}" for i, (name, _, _) in enumerate(tracks)]
@@ -326,37 +428,88 @@ def _render_interactive_epoch_header() -> None:
             t_idx = track_names.index(chosen)
             selected_label, active_states, selected_frame = tracks[t_idx]
             epochs_dt = [_parse_iso_utc(s.epoch) for s in active_states]
-            default_dt = epochs_dt[0]
+            default_utc = epochs_dt[0]
             span_key = (
                 f"{selected_label}|{epochs_dt[0].isoformat()}"
                 f"|{epochs_dt[-1].isoformat()}"
             )
             if st.session_state.get("_epoch_hdr_span_sig") != span_key:
                 st.session_state["_epoch_hdr_span_sig"] = span_key
-                st.session_state["_epoch_hdr_date"] = epochs_dt[0].date()
-                st.session_state["_epoch_hdr_time"] = epochs_dt[0].strftime("%H:%M:%S")
+                _sync_ui_and_utc_from_utc_dt(epochs_dt[0])
                 st.session_state["_epoch_hdr_pct"] = 0.0
         else:
             st.session_state["_epoch_hdr_globe_payload"] = None
             with c_track:
                 st.caption("Launch a trajectory to inspect T0 & After-Epoch.")
 
-        st.session_state.setdefault("_epoch_hdr_date", default_dt.date())
-        st.session_state.setdefault("_epoch_hdr_time", default_dt.strftime("%H:%M:%S"))
+        if (
+            "_epoch_hdr_ui_date" not in st.session_state
+            or "_epoch_hdr_ui_time" not in st.session_state
+        ):
+            _sync_ui_and_utc_from_utc_dt(default_utc)
         st.session_state.setdefault("_epoch_hdr_pct", 0.0)
 
+        def _on_ui_datetime_change() -> None:
+            if not active_states:
+                return
+            try:
+                t_u = _ui_date_time_to_utc(
+                    st.session_state["_epoch_hdr_ui_date"],
+                    st.session_state["_epoch_hdr_ui_time"],
+                )
+                st.session_state["_epoch_hdr_date"] = t_u.date()
+                st.session_state["_epoch_hdr_time"] = t_u.strftime("%H:%M:%S")
+                t0_cb, t_end_cb = epochs_dt[0], epochs_dt[-1]
+                span_cb = max(1.0, (t_end_cb - t0_cb).total_seconds())
+                pct_cb = ((t_u - t0_cb).total_seconds() / span_cb) * 100.0
+                st.session_state["_epoch_hdr_pct"] = round(
+                    min(max(pct_cb, 0.0), 100.0), 2
+                )
+            except Exception:  # noqa: BLE001
+                pass
+
         with c_date:
-            check_date = st.date_input("After-Epoch Date (UTC)", key="_epoch_hdr_date")
+            check_date = st.date_input(
+                "After-Epoch Date (IST)" if is_ist else "After-Epoch Date (UTC)",
+                key="_epoch_hdr_ui_date",
+                on_change=_on_ui_datetime_change,
+            )
         with c_time:
             check_time_str = st.text_input(
-                "After-Epoch Time (HH:MM:SS UTC)", key="_epoch_hdr_time"
+                "After-Epoch Time (HH:MM:SS IST)"
+                if is_ist
+                else "After-Epoch Time (HH:MM:SS UTC)",
+                key="_epoch_hdr_ui_time",
+                on_change=_on_ui_datetime_change,
             )
 
+        try:
+            target_dt = _ui_date_time_to_utc(check_date, check_time_str)
+            st.session_state["_epoch_hdr_date"] = target_dt.date()
+            st.session_state["_epoch_hdr_time"] = target_dt.strftime("%H:%M:%S")
+            target_ist = target_dt.astimezone(_IST_TZ)
+        except ValueError:
+            tz_name = "IST" if is_ist else "UTC"
+            st.warning(f"Enter 24-hour {tz_name} time as `HH:MM:SS` (e.g., `13:10:00`).")
+            return
+
         if not active_states:
+            if is_ist:
+                st.caption(
+                    f"Auto-converted: **`{target_ist:%Y-%m-%d %H:%M:%S} IST`** "
+                    f"→ **`{target_dt:%Y-%m-%d %H:%M:%S} UTC`**"
+                )
+            else:
+                st.caption(
+                    f"In IST: **`{target_ist:%Y-%m-%d %H:%M:%S} IST`** "
+                    f"(from **`{target_dt:%Y-%m-%d %H:%M:%S} UTC`**)"
+                )
             return
 
         t0_dt = epochs_dt[0]
         t_end_dt = epochs_dt[-1]
+        t0_ist = t0_dt.astimezone(_IST_TZ)
+        t_end_ist = t_end_dt.astimezone(_IST_TZ)
         total_span_s = max(1.0, (t_end_dt - t0_dt).total_seconds())
         s_init = active_states[0]
         init_info = _state_metrics_dict(
@@ -374,52 +527,23 @@ def _render_interactive_epoch_header() -> None:
         def _set_target_dt(dt_pick: datetime) -> None:
             clamped = min(max(dt_pick, t0_dt), t_end_dt)
             pct_val = ((clamped - t0_dt).total_seconds() / total_span_s) * 100.0
-            st.session_state["_epoch_hdr_date"] = clamped.date()
-            st.session_state["_epoch_hdr_time"] = clamped.strftime("%H:%M:%S")
+            _sync_ui_and_utc_from_utc_dt(clamped)
             st.session_state["_epoch_hdr_pct"] = round(pct_val, 2)
 
         def _on_slider_change() -> None:
             pct = float(st.session_state.get("_epoch_hdr_pct", 0.0))
             picked = t0_dt + timedelta(seconds=(pct / 100.0) * total_span_s)
-            st.session_state["_epoch_hdr_date"] = picked.date()
-            st.session_state["_epoch_hdr_time"] = picked.strftime("%H:%M:%S")
+            _sync_ui_and_utc_from_utc_dt(picked)
 
-        q1, q2, q3, q4, q5, q_slider = st.columns([0.55, 0.55, 0.55, 0.65, 0.55, 2.65])
-        q1.button(
-            "T0",
-            width="stretch",
-            key="_epoch_btn_t0",
-            on_click=_set_target_dt,
-            args=(t0_dt,),
+        q1, q2, q3, q4, q5, q6, q_slider = st.columns(
+            [0.48, 0.50, 0.50, 0.58, 0.50, 0.50, 2.34]
         )
-        q2.button(
-            "+1h",
-            width="stretch",
-            key="_epoch_btn_1h",
-            on_click=_set_target_dt,
-            args=(t0_dt + timedelta(hours=1),),
-        )
-        q3.button(
-            "+6h",
-            width="stretch",
-            key="_epoch_btn_6h",
-            on_click=_set_target_dt,
-            args=(t0_dt + timedelta(hours=6),),
-        )
-        q4.button(
-            "+24h",
-            width="stretch",
-            key="_epoch_btn_24h",
-            on_click=_set_target_dt,
-            args=(t0_dt + timedelta(hours=24),),
-        )
-        q5.button(
-            "End",
-            width="stretch",
-            key="_epoch_btn_end",
-            on_click=_set_target_dt,
-            args=(t_end_dt,),
-        )
+        q1.button("T0", width="stretch", key="_epoch_btn_t0", on_click=_set_target_dt, args=(t0_dt,))
+        q2.button("+1h", width="stretch", key="_epoch_btn_1h", on_click=_set_target_dt, args=(t0_dt + timedelta(hours=1),))
+        q3.button("+6h", width="stretch", key="_epoch_btn_6h", on_click=_set_target_dt, args=(t0_dt + timedelta(hours=6),))
+        q4.button("+24h", width="stretch", key="_epoch_btn_24h", on_click=_set_target_dt, args=(t0_dt + timedelta(hours=24),))
+        q5.button("Now", width="stretch", key="_epoch_btn_now", on_click=_set_target_dt, args=(datetime.now(timezone.utc).replace(microsecond=0),))
+        q6.button("End", width="stretch", key="_epoch_btn_end", on_click=_set_target_dt, args=(t_end_dt,))
         with q_slider:
             st.slider(
                 "Timeline Scrub (%)",
@@ -430,26 +554,6 @@ def _render_interactive_epoch_header() -> None:
                 on_change=_on_slider_change,
                 label_visibility="collapsed",
             )
-
-        try:
-            parts = [int(p) for p in check_time_str.strip().split(":")]
-            if len(parts) == 2:
-                parts.append(0)
-            if len(parts) != 3:
-                raise ValueError("Use HH:MM:SS")
-            hh, mm, ss = parts
-            target_dt = datetime(
-                check_date.year,
-                check_date.month,
-                check_date.day,
-                hh,
-                mm,
-                ss,
-                tzinfo=timezone.utc,
-            )
-        except ValueError:
-            st.warning("Enter 24-hour UTC time as `HH:MM:SS` (e.g., `14:30:00`).")
-            return
 
         state_info, status_msg = _interpolate_state_at(
             active_states, epochs_dt, target_dt, selected_frame
@@ -473,7 +577,7 @@ def _render_interactive_epoch_header() -> None:
                 "lat_str": init_info["lat_str"],
                 "lon_str": init_info["lon_str"],
                 "alt_km": f"{init_info['alt_km']:.1f}",
-                "epoch": f"{t0_dt:%Y-%m-%d %H:%M:%S} UTC",
+                "epoch": f"{t0_ist:%Y-%m-%d %H:%M:%S} IST ({t0_dt:%H:%M:%S} UTC)",
             },
             "target": {
                 "xyz_km": [
@@ -487,7 +591,7 @@ def _render_interactive_epoch_header() -> None:
                 "lon_str": state_info["lon_str"],
                 "alt_km": f"{state_info['alt_km']:.1f}",
                 "elapsed_hr": f"{state_info['elapsed_hr']:.2f}",
-                "epoch": f"{target_dt:%Y-%m-%d %H:%M:%S} UTC",
+                "epoch": f"{target_ist:%Y-%m-%d %H:%M:%S} IST ({target_dt:%H:%M:%S} UTC)",
             },
         }
 
@@ -496,6 +600,7 @@ def _render_interactive_epoch_header() -> None:
             st.markdown(
                 f"<div style='font-size:0.8rem;font-weight:700;color:#22c55e;"
                 f"margin-bottom:4px;'>● INITIAL POINT (T0) — "
+                f"{t0_ist:%Y-%m-%d %H:%M:%S} IST &nbsp;|&nbsp; "
                 f"{t0_dt:%Y-%m-%d %H:%M:%S} UTC</div>",
                 unsafe_allow_html=True,
             )
@@ -512,6 +617,7 @@ def _render_interactive_epoch_header() -> None:
                 f"<div style='font-size:0.8rem;font-weight:700;color:#38bdf8;"
                 f"margin-bottom:4px;'>● AFTER-EPOCH POSITION "
                 f"(T+{state_info['elapsed_hr']:.2f} hr) — "
+                f"{target_ist:%Y-%m-%d %H:%M:%S} IST &nbsp;|&nbsp; "
                 f"{target_dt:%Y-%m-%d %H:%M:%S} UTC</div>",
                 unsafe_allow_html=True,
             )
@@ -535,11 +641,9 @@ def _render_interactive_epoch_header() -> None:
 
         st.caption(
             f"{selected_label} [{selected_frame}] ({status_msg}) | "
-            f"Init XYZ: ({init_info['x_km']:,.1f}, {init_info['y_km']:,.1f}, "
-            f"{init_info['z_km']:,.1f}) km -> "
-            f"After XYZ: ({state_info['x_km']:,.1f}, {state_info['y_km']:,.1f}, "
-            f"{state_info['z_km']:,.1f}) km | "
-            f"Window: {t0_dt:%Y-%m-%d %H:%M} -> {t_end_dt:%Y-%m-%d %H:%M} UTC"
+            f"Converted: `{target_ist:%Y-%m-%d %H:%M:%S} IST` ↔ `{target_dt:%Y-%m-%d %H:%M:%S} UTC` | "
+            f"Window: {t0_ist:%Y-%m-%d %H:%M} -> {t_end_ist:%Y-%m-%d %H:%M} IST "
+            f"({t0_dt:%Y-%m-%d %H:%M} -> {t_end_dt:%Y-%m-%d %H:%M} UTC)"
         )
 
 
@@ -818,6 +922,107 @@ def _render_celestrak_tle_sidebar_widget() -> None:
 # [NASA_CELESTRAK_UI_END]
 
 
+# [NASA_TS_SELECTOR_START]
+_TS_MODE_OPTIONS = ["IST (UTC+05:30)", "UTC", "Both (IST + UTC)"]
+
+
+def _utc_cell_to_ist(val: Any) -> str:
+    import re as _re
+
+    raw = str(val).strip()
+    if not raw or raw.upper() in ("NAN", "NONE", "NAT"):
+        return raw
+    if raw.upper().endswith(" IST"):
+        return raw
+    if raw.upper().endswith(" UTC"):
+        s = raw[:-4].strip()
+    elif raw.upper().endswith("Z"):
+        s = raw[:-1].strip() + "+00:00"
+    else:
+        s = raw
+    if " " in s and "T" not in s:
+        s = s.replace(" ", "T", 1)
+    m_frac = _re.fullmatch(r"(.+?)\.(\d+)([+-]\d{2}:?\d{2})?", s)
+    if m_frac:
+        base_p, frac_p, tz_p = m_frac.group(1), m_frac.group(2), m_frac.group(3) or ""
+        s = f"{base_p}.{frac_p[:6].ljust(6, '0')}{tz_p}"
+    try:
+        dt_u = datetime.fromisoformat(s)
+        dt_u = dt_u.replace(tzinfo=timezone.utc) if dt_u.tzinfo is None else dt_u.astimezone(timezone.utc)
+        dt_i = dt_u + timedelta(hours=5, minutes=30)
+        if dt_i.microsecond:
+            frac_s = f"{dt_i.microsecond:06d}".rstrip("0")
+            if len(frac_s) > 3:
+                ms_val = round(dt_i.microsecond / 1000.0)
+                if ms_val >= 1000:
+                    dt_i = dt_i.replace(microsecond=0) + timedelta(seconds=1)
+                    return dt_i.strftime("%Y-%m-%d %H:%M:%S IST")
+                frac_s = f"{ms_val:03d}".rstrip("0")
+            if frac_s:
+                return f"{dt_i:%Y-%m-%d %H:%M:%S}.{frac_s} IST"
+        return dt_i.strftime("%Y-%m-%d %H:%M:%S IST")
+    except Exception:  # noqa: BLE001
+        return raw
+
+
+def _ist_col_name(col: str) -> str:
+    if "(UTC)" in col:
+        return col.replace("(UTC)", "(IST)")
+    if col.lower() == "epoch":
+        return "epoch_ist"
+    if col.lower().endswith("_utc"):
+        return col[:-4] + "_ist"
+    return f"{col} (IST)"
+
+
+def _ts_file_suffix(ts_mode: str) -> str:
+    if ts_mode == "UTC":
+        return "utc"
+    if ts_mode.startswith("Both"):
+        return "ist_utc"
+    return "ist"
+
+
+def _apply_table_ts_mode(df_in: pd.DataFrame, ts_mode: str) -> pd.DataFrame:
+    """Return a copy of df_in showing IST-only, UTC-only, or Both timestamp columns."""
+    if df_in is None or df_in.empty:
+        return df_in
+    out = df_in.copy()
+    want_ist = ts_mode.startswith("IST") or ts_mode.startswith("Both")
+    want_utc = ts_mode == "UTC" or ts_mode.startswith("Both")
+
+    cols = list(out.columns)
+    utc_cols = [
+        c for c in cols
+        if "(UTC)" in c or c.lower() == "epoch" or c.lower().endswith("_utc")
+    ]
+    if not utc_cols:
+        return out
+
+    for c in reversed(utc_cols):
+        ist_c = _ist_col_name(c)
+        has_ist = ist_c in out.columns
+        if want_ist and not want_utc:
+            ist_series = out[ist_c] if has_ist else out[c].map(_utc_cell_to_ist)
+            idx_c = list(out.columns).index(c)
+            out = out.drop(columns=[c])
+            if not has_ist:
+                out.insert(idx_c, ist_c, ist_series)
+        elif want_utc and not want_ist:
+            if has_ist:
+                out = out.drop(columns=[ist_c])
+        else:
+            if not has_ist:
+                idx_c = list(out.columns).index(c) + 1
+                out.insert(idx_c, ist_c, out[c].map(_utc_cell_to_ist))
+    return out
+
+
+def _sync_global_ts_to_tab3() -> None:
+    if "_global_ts_mode" in st.session_state:
+        st.session_state["gt_ts_format"] = st.session_state["_global_ts_mode"]
+# [NASA_TS_SELECTOR_END]
+
 # [NASA_MISSION_ANALYTICS_START]
 def _render_ground_track_and_pass_predictor() -> None:
     """Render 2D Ground-Track Map, Station Pass Table + CSV, & Eclipse Windows."""
@@ -925,6 +1130,39 @@ def _render_ground_track_and_pass_predictor() -> None:
         "alt_m": float(gs_alt),
     }
 
+    mc1, mc2 = st.columns([1.4, 1.2])
+    gt_window_mode = mc1.selectbox(
+        "2D Ground-Track Window",
+        ["1 Orbit (Clean)", "2 Orbits", "6 Hours", "1 Day (24h)", "Full Track"],
+        index=0,
+        key="_gt_window_mode",
+        help="Shows a clean sliding orbit window centered on your selected After-Epoch time (avoids 450 overlapping tracks on 30-day runs).",
+    )
+    gt_proj_label = mc2.selectbox(
+        "2D Map Projection",
+        ["Equirectangular (Flat World)", "Natural Earth (Oval)", "Orthographic (Globe)"],
+        index=0,
+        key="_gt_projection_label",
+    )
+    gt_proj_type = (
+        "orthographic"
+        if "Orthographic" in gt_proj_label
+        else ("natural earth" if "Natural" in gt_proj_label else "equirectangular")
+    )
+    _tgt_dt_map = None
+    if chk_date is not None and isinstance(chk_time, str):
+        try:
+            _pm = [int(p) for p in chk_time.strip().split(":")]
+            if len(_pm) == 2:
+                _pm.append(0)
+            if len(_pm) == 3:
+                _tgt_dt_map = datetime(
+                    chk_date.year, chk_date.month, chk_date.day,
+                    _pm[0], _pm[1], _pm[2], tzinfo=timezone.utc,
+                )
+        except ValueError:
+            _tgt_dt_map = None
+
     fig_geo = build_ground_track_figure(
         states=active_states,
         epochs_dt=epochs_dt,
@@ -932,11 +1170,24 @@ def _render_ground_track_and_pass_predictor() -> None:
         track_name=selected_label,
         target_info=target_info,
         station=station_meta,
+        window_mode=gt_window_mode,
+        target_dt_utc=_tgt_dt_map,
+        projection_type=gt_proj_type,
     )
     st.plotly_chart(
         fig_geo,
         width="stretch",
         config={"scrollZoom": True, "displayModeBar": False, "responsive": True},
+    )
+
+    if "_global_ts_mode" not in st.session_state:
+        st.session_state["_global_ts_mode"] = st.session_state.get("gt_ts_format", "IST (UTC+05:30)")
+    _ts_mode = st.radio(
+        "Timestamp Display (Passes, Eclipses, Ephemeris Table & CSV)",
+        _TS_MODE_OPTIONS,
+        horizontal=True,
+        key="_global_ts_mode",
+        on_change=_sync_global_ts_to_tab3,
     )
 
     passes = predict_ground_station_passes(
@@ -972,14 +1223,15 @@ def _render_ground_track_and_pass_predictor() -> None:
             }
             for p in passes
         ]
-        df_passes = pd.DataFrame(rows)
+        df_passes = _apply_table_ts_mode(pd.DataFrame(rows), _ts_mode)
         st.dataframe(df_passes, width="stretch", hide_index=True)
 
         safe_station = re.sub(r"[^A-Za-z0-9_-]+", "_", station_meta["name"]).strip("_")
+        _p_sfx = _ts_file_suffix(_ts_mode)
         st.download_button(
-            label="Download Passes (CSV)",
+            label=f"Download Passes ({_p_sfx.upper()} CSV)",
             data=df_passes.to_csv(index=False).encode("utf-8"),
-            file_name=f"{selected_label}_{safe_station}_passes.csv",
+            file_name=f"{selected_label}_{safe_station}_passes_{_p_sfx}.csv",
             mime="text/csv",
             key="_dl_passes_csv",
         )
@@ -1034,7 +1286,7 @@ def _render_ground_track_and_pass_predictor() -> None:
             }
             for w in eclipse_summary.windows
         ]
-        df_ecl = pd.DataFrame(ecl_rows)
+        df_ecl = _apply_table_ts_mode(pd.DataFrame(ecl_rows), _ts_mode)
         st.dataframe(df_ecl, width="stretch", hide_index=True)
     else:
         st.success(
@@ -1304,6 +1556,91 @@ PRESET_CATALOG: dict[str, dict[str, Any]] = {
     },
 }
 
+# [NASA_INIT_EPOCH_IST_START]
+_SB_IST_DELTA = timedelta(hours=5, minutes=30)
+_SB_IST_TZ = timezone(_SB_IST_DELTA)
+
+
+def _parse_init_epoch_to_utc_dt(raw_epoch: str, default_tz_label: str) -> tuple[datetime, str]:
+    """Parse manual Initial Epoch (IST, UTC, ISO Z, or offset) into aware UTC datetime."""
+    import re as _re
+
+    s = str(raw_epoch).strip()
+    if not s:
+        raise ValueError("Initial Epoch cannot be empty.")
+
+    explicit_tz = None
+    upper = s.upper()
+    if upper.endswith(" IST"):
+        s = s[:-4].strip()
+        explicit_tz = "IST"
+    elif upper.endswith(" UTC"):
+        s = s[:-4].strip()
+        explicit_tz = "UTC"
+    elif upper.endswith("Z"):
+        s = s[:-1].strip() + "+00:00"
+        explicit_tz = "OFFSET"
+
+    s_norm = _re.sub(r"^(\d{4})/(\d{2})/(\d{2})", r"\1-\2-\3", s)
+    if " " in s_norm and "T" not in s_norm:
+        s_norm = s_norm.replace(" ", "T", 1)
+
+    if _re.fullmatch(r"\d{4}-\d{2}-\d{2}", s_norm):
+        s_norm += "T00:00:00"
+    elif _re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{1,2}:\d{2}", s_norm):
+        s_norm += ":00"
+
+    m_frac = _re.fullmatch(r"(.+?)\.(\d+)(Z|[+-]\d{2}:?\d{2})?", s_norm)
+    if m_frac:
+        base_part, frac_part, tz_part = m_frac.group(1), m_frac.group(2), m_frac.group(3) or ""
+        frac_fixed = frac_part[:6].ljust(6, "0")
+        s_norm = f"{base_part}.{frac_fixed}{tz_part}"
+
+    s_norm = _re.sub(r"T(\d):", r"T0\1:", s_norm)
+
+    dt_parsed = datetime.fromisoformat(s_norm)
+    if dt_parsed.tzinfo is not None:
+        return dt_parsed.astimezone(timezone.utc), "explicit"
+    if explicit_tz == "IST":
+        return dt_parsed.replace(tzinfo=_SB_IST_TZ).astimezone(timezone.utc), "IST suffix"
+    if explicit_tz == "UTC":
+        return dt_parsed.replace(tzinfo=timezone.utc), "UTC suffix"
+    if "IST" in str(default_tz_label):
+        return dt_parsed.replace(tzinfo=_SB_IST_TZ).astimezone(timezone.utc), "IST clock"
+    return dt_parsed.replace(tzinfo=timezone.utc), "UTC clock"
+
+
+def _fmt_epoch_utc_z(dt_utc: datetime) -> str:
+    if dt_utc.microsecond:
+        return dt_utc.isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return dt_utc.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _fmt_epoch_ist_str(dt_utc: datetime) -> str:
+    dt_i = dt_utc.astimezone(_SB_IST_TZ)
+    if dt_i.microsecond:
+        return dt_i.strftime("%Y-%m-%d %H:%M:%S.%f").rstrip("0").rstrip(".")
+    return dt_i.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _on_sb_init_epoch_tz_change() -> None:
+    """Auto-convert the sidebar Initial Epoch box when toggling IST <-> UTC."""
+    old_tz = str(st.session_state.get("_sb_init_epoch_tz_prev", "IST (UTC+05:30)"))
+    new_tz = str(st.session_state.get("_sb_init_epoch_tz", "IST (UTC+05:30)"))
+    if new_tz == old_tz:
+        return
+    try:
+        raw_cur = str(st.session_state.get("_sb_init_epoch_str", ""))
+        dt_u, _ = _parse_init_epoch_to_utc_dt(raw_cur, old_tz)
+        if "IST" in new_tz:
+            st.session_state["_sb_init_epoch_str"] = _fmt_epoch_ist_str(dt_u)
+        else:
+            st.session_state["_sb_init_epoch_str"] = _fmt_epoch_utc_z(dt_u)
+    except Exception:  # noqa: BLE001
+        pass
+    st.session_state["_sb_init_epoch_tz_prev"] = new_tz
+# [NASA_INIT_EPOCH_IST_END]
+
 if "mission_objects" not in st.session_state:
     st.session_state["mission_objects"] = []
 
@@ -1454,9 +1791,66 @@ with st.sidebar:
             ],
         )
 
+    st.session_state.setdefault("_sb_init_epoch_tz", "IST (UTC+05:30)")
+    st.session_state.setdefault("_sb_init_epoch_tz_prev", st.session_state["_sb_init_epoch_tz"])
+    st.session_state.setdefault("_sb_init_epoch_str", "2026-12-15 05:30:00")
+
+    sb_init_epoch_tz = st.session_state["_sb_init_epoch_tz"]
+    sb_epoch_utc_str = "2026-12-15T00:00:00Z"
+    sb_epoch_parse_err = None
+
+    if input_mode in ("Manual Cartesian State", "Manual Keplerian Elements"):
+        ep_c1, ep_c2 = st.columns([1.05, 1.55])
+        with ep_c1:
+            sb_init_epoch_tz = st.selectbox(
+                "Epoch Clock",
+                ["IST (UTC+05:30)", "UTC"],
+                key="_sb_init_epoch_tz",
+                on_change=_on_sb_init_epoch_tz_change,
+                help="Enter Initial Epoch T0 in IST or UTC. Auto-converts to UTC for Orekit.",
+            )
+            st.session_state["_sb_init_epoch_tz_prev"] = sb_init_epoch_tz
+        sb_is_ist = "IST" in sb_init_epoch_tz
+        with ep_c2:
+            sb_raw_epoch = st.text_input(
+                "Initial Epoch (IST)" if sb_is_ist else "Initial Epoch (UTC)",
+                key="_sb_init_epoch_str",
+                help="e.g. 2026-12-20 17:02:26.247 (IST) or 2026-12-20T11:32:26.247Z (UTC).",
+            )
+        try:
+            _ep_u_dt, _ep_src = _parse_init_epoch_to_utc_dt(sb_raw_epoch, sb_init_epoch_tz)
+            sb_epoch_utc_str = _fmt_epoch_utc_z(_ep_u_dt)
+            if sb_is_ist and _ep_src == "explicit":
+                st.caption(
+                    f"Explicit TZ kept → **`{sb_epoch_utc_str}`** "
+                    f"(`{_fmt_epoch_ist_str(_ep_u_dt)} IST`)"
+                )
+            elif sb_is_ist:
+                st.caption(
+                    f"Auto-converted: `{_fmt_epoch_ist_str(_ep_u_dt)} IST` "
+                    f"→ **`{sb_epoch_utc_str}`**"
+                )
+            else:
+                st.caption(
+                    f"In IST: `{_fmt_epoch_ist_str(_ep_u_dt)} IST` "
+                    f"(`{sb_epoch_utc_str}`)"
+                )
+        except ValueError as _ep_err:
+            sb_epoch_parse_err = str(_ep_err)
+            st.warning(f"Initial Epoch format: {_ep_err}")
+    elif input_mode in SIDEBAR_OPERATOR_MODES:
+        sb_init_epoch_tz = st.selectbox(
+            "Initial Epoch Clock (if no Z/offset)",
+            ["IST (UTC+05:30)", "UTC"],
+            key="_sb_init_epoch_tz",
+            on_change=_on_sb_init_epoch_tz_change,
+            help="Applies when Operator epoch has no trailing Z or +HH:MM offset (or append IST).",
+        )
+        st.session_state["_sb_init_epoch_tz_prev"] = sb_init_epoch_tz
+
     with st.form("mission_console_form"):
         sat_name = "SENTINEL-LEO"
-        epoch_str = "2026-12-15T00:00:00Z"
+        epoch_str = sb_epoch_utc_str
         input_frame = "GCRF"
         pos_x, pos_y, pos_z = 6_978_137.0, 0.0, 0.0
         vel_x, vel_y, vel_z = 0.0, -1_028.15, 7_488.35
@@ -1494,10 +1888,9 @@ with st.sidebar:
 
         if input_mode in ("Manual Cartesian State", *SIDEBAR_OPERATOR_MODES):
             if input_mode == "Manual Cartesian State":
-                sat_name = st.text_input("Satellite Name", value="SENTINEL-LEO")
-                c1, c2 = st.columns([1.8, 1.2])
-                epoch_str = c1.text_input("Epoch (UTC)", value="2026-12-15T00:00:00Z")
-                input_frame = c2.selectbox("Input Frame", ALL_FRAMES)
+                c_n, c_f = st.columns([1.6, 1.2])
+                sat_name = c_n.text_input("Satellite Name", value="SENTINEL-LEO")
+                input_frame = c_f.selectbox("Input Frame", ALL_FRAMES)
                 p1, p2, p3 = st.columns(3)
                 pos_x = p1.number_input("X (m)", value=6_978_137.0, format="%.2f")
                 pos_y = p2.number_input("Y (m)", value=0.0, format="%.2f")
@@ -1521,10 +1914,9 @@ with st.sidebar:
 
         elif input_mode == "Manual Keplerian Elements":
             default_k_name = preset_data["name"] if preset_data else "KEPLER-SAT"
-            sat_name = st.text_input("Satellite Name", value=default_k_name)
-            c1, c2 = st.columns([1.8, 1.2])
-            epoch_str = c1.text_input("Epoch (UTC)", value="2026-12-15T00:00:00Z")
-            input_frame = c2.selectbox("Input Frame", ["GCRF", "EME2000", "TOD", "MOD"])
+            c_n, c_f = st.columns([1.6, 1.2])
+            sat_name = c_n.text_input("Satellite Name", value=default_k_name)
+            input_frame = c_f.selectbox("Input Frame", ["GCRF", "EME2000", "TOD", "MOD"])
             k1, k2 = st.columns(2)
             sma_km = k1.number_input(
                 "SMA a (km)", min_value=6480.0, value=float(sma_km)
@@ -1925,6 +2317,11 @@ with st.sidebar:
         width="stretch",
     ):
         st.session_state["mission_objects"] = []
+        st.session_state.pop("_od_prefer_tab1_ephem", None)
+        st.session_state.pop("latest_propagated_ephemeris", None)
+        st.session_state.pop("latest_ground_track_df", None)
+        st.session_state.pop("_epoch_hdr_globe_payload", None)
+        st.session_state.pop("_epoch_hdr_span_sig", None)
         st.rerun()
 
 st.markdown(
@@ -1979,6 +2376,9 @@ if submitted:
                 )
 
             elif input_mode == "Manual Keplerian Elements":
+                if sb_epoch_parse_err:
+                    raise ValueError(f"Invalid Initial Epoch: {sb_epoch_parse_err}")
+                epoch_utc_final = sb_epoch_utc_str
                 elems = OrbitalElements(
                     semi_major_axis_m=sma_km * 1000.0,
                     eccentricity=ecc,
@@ -1990,7 +2390,7 @@ if submitted:
                 )
                 sat_input = SatelliteInput(
                     satellite_name=sat_name.strip() or "KEPLER-SAT",
-                    epoch=epoch_str.strip(),
+                    epoch=epoch_utc_final,
                     time_scale="UTC",
                     coordinate_frame=input_frame,
                     orbital_elements=elems,
@@ -1998,9 +2398,16 @@ if submitted:
                 )
 
             else:
+                if input_mode == "Manual Cartesian State":
+                    if sb_epoch_parse_err:
+                        raise ValueError(f"Invalid Initial Epoch: {sb_epoch_parse_err}")
+                    epoch_utc_final = sb_epoch_utc_str
+                else:
+                    _op_dt_u, _ = _parse_init_epoch_to_utc_dt(epoch_str, sb_init_epoch_tz)
+                    epoch_utc_final = _fmt_epoch_utc_z(_op_dt_u)
                 sat_input = SatelliteInput(
                     satellite_name=sat_name.strip() or "CARTESIAN-SAT",
-                    epoch=epoch_str.strip(),
+                    epoch=epoch_utc_final,
                     time_scale="UTC",
                     coordinate_frame=input_frame,
                     position_m=Vector3D(x=pos_x, y=pos_y, z=pos_z),
@@ -2194,6 +2601,9 @@ if submitted:
         entry["sim_speed"] = float(default_sim_speed)
         existing.append(entry)
         st.session_state["mission_objects"] = existing
+        st.session_state["_od_prefer_tab1_ephem"] = False
+        st.session_state["latest_propagated_ephemeris"] = ephemeris
+        st.session_state.pop("latest_ground_track_df", None)
 
     except Exception as exc:  # noqa: BLE001
         st.error(f"Propagation failed: {exc}")
@@ -2325,18 +2735,21 @@ if mission_objects:
         ev_l, ev_r = st.columns(2)
         ev_l.subheader(f"Ground-Station Passes ({gs_name})")
         if passes_df is not None and not passes_df.empty:
-            ev_l.dataframe(passes_df, width="stretch", height=280)
+            _btm_ts = st.session_state.get("_global_ts_mode", "IST (UTC+05:30)")
+            ev_l.dataframe(_apply_table_ts_mode(passes_df, _btm_ts), width="stretch", height=280)
         else:
             ev_l.info("No passes above elevation mask or pass analysis disabled.")
 
         ev_r.subheader("Earth Eclipse (Umbra) Windows")
         if eclipse_df is not None and not eclipse_df.empty:
-            ev_r.dataframe(eclipse_df, width="stretch", height=280)
+            _btm_ts = st.session_state.get("_global_ts_mode", "IST (UTC+05:30)")
+            ev_r.dataframe(_apply_table_ts_mode(eclipse_df, _btm_ts), width="stretch", height=280)
         else:
             ev_r.info("No umbra windows detected or eclipse analysis disabled.")
 
     with tab_table:
-        st.dataframe(df, width="stretch", height=340)
+        _tbl_ts = st.session_state.get("_global_ts_mode", "IST (UTC+05:30)")
+        st.dataframe(_apply_table_ts_mode(df, _tbl_ts), width="stretch", height=340)
 
     with tab_val:
         st.write(
@@ -2364,10 +2777,13 @@ if mission_objects:
 
     with tab_export:
         d1, d2 = st.columns(2)
+        _exp_ts = st.session_state.get("_global_ts_mode", "IST (UTC+05:30)")
+        _exp_sfx = _ts_file_suffix(_exp_ts)
+        _df_exp = _apply_table_ts_mode(df, _exp_ts)
         d1.download_button(
-            "⬇️ Download Complete Ephemeris + Elements (.csv)",
-            data=df.to_csv(index=False).encode("utf-8"),
-            file_name=f"{seg.satellite_name}_ephemeris.csv",
+            f"⬇️ Download Complete Ephemeris + Elements ({_exp_sfx.upper()} .csv)",
+            data=_df_exp.to_csv(index=False).encode("utf-8"),
+            file_name=f"{seg.satellite_name}_ephemeris_{_exp_sfx}.csv",
             mime="text/csv",
             width="stretch",
         )

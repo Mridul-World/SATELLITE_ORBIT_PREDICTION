@@ -715,17 +715,275 @@ def _compute_ground_track_dataframe(states: list[Any], sat_name: str) -> pd.Data
     return pd.DataFrame(rows)
 
 
+# [NASA_FRAME_IST_FIX_START]
+_orig_compute_ground_track_dataframe = _compute_ground_track_dataframe
+
+
+def _detect_states_frame(states: list[Any], sat_name: str = "") -> str:
+    """Discover the true coordinate frame (TEME, GCRF, EME2000, ITRF, TOD, MOD) owning `states`."""
+    target_id = id(states)
+    ep0 = str(states[0].epoch) if states else ""
+    epn = str(states[-1].epoch) if states else ""
+
+    def _from_ephem(ep: Any) -> str | None:
+        segs = getattr(ep, "segments", None)
+        if not isinstance(segs, list):
+            return None
+        for seg in segs:
+            s_list = getattr(seg, "states", None)
+            if isinstance(s_list, list) and s_list and id(s_list) == target_id:
+                return str(getattr(seg, "coordinate_frame", None) or "GCRF")
+        return None
+
+    def _from_ephem_match(ep: Any) -> str | None:
+        segs = getattr(ep, "segments", None)
+        if not isinstance(segs, list) or not ep0:
+            return None
+        for seg in segs:
+            s_list = getattr(seg, "states", None)
+            if isinstance(s_list, list) and len(s_list) == len(states):
+                nm = str(getattr(seg, "satellite_name", "") or "")
+                if (
+                    str(s_list[0].epoch) == ep0
+                    and str(s_list[-1].epoch) == epn
+                    and (not sat_name or not nm or nm == sat_name)
+                ):
+                    return str(getattr(seg, "coordinate_frame", None) or "GCRF")
+        return None
+
+    objs = st.session_state.get("mission_objects")
+    if isinstance(objs, list):
+        for entry in objs:
+            if isinstance(entry, dict):
+                fr = _from_ephem(entry.get("ephemeris"))
+                if fr:
+                    return fr
+    ep_latest = st.session_state.get("latest_propagated_ephemeris")
+    fr = _from_ephem(ep_latest)
+    if fr:
+        return fr
+    for k, v in st.session_state.items():
+        if str(k).startswith("_"):
+            continue
+        fr = _from_ephem(v)
+        if fr:
+            return fr
+
+    if isinstance(objs, list):
+        for entry in objs:
+            if isinstance(entry, dict):
+                fr = _from_ephem_match(entry.get("ephemeris"))
+                if fr:
+                    return fr
+    fr = _from_ephem_match(ep_latest)
+    if fr:
+        return fr
+    for k, v in st.session_state.items():
+        if str(k).startswith("_"):
+            continue
+        fr = _from_ephem_match(v)
+        if fr:
+            return fr
+
+    if states and getattr(states[0], "coordinate_frame", None):
+        return str(states[0].coordinate_frame)
+    return "GCRF"
+
+
+def _convert_states_to_gcrf(states: list[Any], frame_name: str) -> list[Any]:
+    """Convert OrbitState list from TEME/EME2000/TOD/MOD/ITRF -> GCRF for exact WGS-84 projection."""
+    from datetime import datetime as _dt, timezone as _tz
+    from types import SimpleNamespace as _NS
+
+    fu = (frame_name or "GCRF").upper()
+    if any(k in fu for k in ("GCRF", "ICRF")):
+        return states
+
+    def _parse_dt(ep_s: str) -> _dt:
+        raw = str(ep_s).strip()
+        iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+        d = _dt.fromisoformat(iso)
+        return d.replace(tzinfo=_tz.utc) if d.tzinfo is None else d.astimezone(_tz.utc)
+
+    try:
+        from org.hipparchus.geometry.euclidean.threed import Vector3D as _OVec
+        from org.orekit.frames import FramesFactory as _FF
+        from org.orekit.time import AbsoluteDate as _AD, TimeScalesFactory as _TSF
+        from org.orekit.utils import IERSConventions as _IC, PVCoordinates as _PV
+
+        utc_scale = _TSF.getUTC()
+        gcrf = _FF.getGCRF()
+        if "TEME" in fu:
+            src_frame = _FF.getTEME()
+        elif "EME2000" in fu or "J2000" in fu:
+            src_frame = _FF.getEME2000()
+        elif "ITRF" in fu or "ECEF" in fu or "FIXED" in fu:
+            src_frame = _FF.getITRF(_IC.IERS_2010, True)
+        elif "TOD" in fu:
+            src_frame = _FF.getTOD(_IC.IERS_2010, True)
+        elif "MOD" in fu:
+            src_frame = _FF.getMOD(_IC.IERS_2010)
+        else:
+            src_frame = None
+
+        if src_frame is not None:
+            out: list[Any] = []
+            for s in states:
+                d_py = _parse_dt(s.epoch)
+                sec = d_py.second + d_py.microsecond / 1e6
+                ad = _AD(d_py.year, d_py.month, d_py.day, d_py.hour, d_py.minute, float(sec), utc_scale)
+                pv_in = _PV(
+                    _OVec(float(s.position_m.x), float(s.position_m.y), float(s.position_m.z)),
+                    _OVec(float(s.velocity_m_s.x), float(s.velocity_m_s.y), float(s.velocity_m_s.z)),
+                )
+                pv_g = src_frame.getTransformTo(gcrf, ad).transformPVCoordinates(pv_in)
+                pg, vg = pv_g.getPosition(), pv_g.getVelocity()
+                out.append(
+                    _NS(
+                        epoch=s.epoch,
+                        position_m=_NS(x=float(pg.getX()), y=float(pg.getY()), z=float(pg.getZ())),
+                        velocity_m_s=_NS(x=float(vg.getX()), y=float(vg.getY()), z=float(vg.getZ())),
+                    )
+                )
+            return out
+    except Exception:  # noqa: BLE001
+        pass
+
+    if any(k in fu for k in ("TEME", "TOD", "MOD")):
+        out_fb: list[Any] = []
+        arcsec = math.pi / (180.0 * 3600.0)
+        for s in states:
+            d_py = _parse_dt(s.epoch)
+            jd = d_py.timestamp() / 86400.0 + 2440587.5
+            t_c = (jd - 2451545.0) / 36525.0
+            zeta = (2306.2181 * t_c + 0.30188 * t_c * t_c + 0.017998 * t_c**3) * arcsec
+            z_a = (2306.2181 * t_c + 1.09468 * t_c * t_c + 0.018203 * t_c**3) * arcsec
+            th_p = (2004.3109 * t_c - 0.42665 * t_c * t_c - 0.041833 * t_c**3) * arcsec
+
+            def _rot_mod_to_j2k(vx: float, vy: float, vz: float) -> tuple[float, float, float]:
+                cz1, sz1 = math.cos(z_a), math.sin(z_a)
+                x1, y1, z1 = cz1 * vx + sz1 * vy, -sz1 * vx + cz1 * vy, vz
+                cth, sth = math.cos(-th_p), math.sin(-th_p)
+                x2, y2, z2 = cth * x1 - sth * z1, y1, sth * x1 + cth * z1
+                cz2, sz2 = math.cos(zeta), math.sin(zeta)
+                return cz2 * x2 + sz2 * y2, -sz2 * x2 + cz2 * y2, z2
+
+            gx, gy, gz = _rot_mod_to_j2k(s.position_m.x, s.position_m.y, s.position_m.z)
+            gvx, gvy, gvz = _rot_mod_to_j2k(s.velocity_m_s.x, s.velocity_m_s.y, s.velocity_m_s.z)
+            out_fb.append(
+                _NS(
+                    epoch=s.epoch,
+                    position_m=_NS(x=gx, y=gy, z=gz),
+                    velocity_m_s=_NS(x=gvx, y=gvy, z=gvz),
+                )
+            )
+        return out_fb
+    return states
+
+
+def _compute_ground_track_dataframe(
+    states: list[Any], sat_name: str, frame_name: str | None = None
+) -> pd.DataFrame:
+    """Frame-aware ground-track table (TEME/ITRF/TOD/MOD/EME2000 -> GCRF) + Epoch (IST) column."""
+    from datetime import datetime as _dt, timedelta as _td, timezone as _tz
+    import re as _re
+
+    true_frame = frame_name or _detect_states_frame(states, sat_name)
+    gcrf_states = _convert_states_to_gcrf(states, true_frame) if states else states
+    df_out = _orig_compute_ground_track_dataframe(gcrf_states, sat_name)
+
+    if isinstance(df_out, pd.DataFrame) and not df_out.empty and "Epoch (UTC)" in df_out.columns:
+        ist_delta = _td(hours=5, minutes=30)
+        ist_vals: list[str] = []
+        for ep_s in df_out["Epoch (UTC)"]:
+            try:
+                raw = str(ep_s).strip()
+                iso = raw[:-1] + "+00:00" if raw.endswith("Z") else raw
+                mf = _re.fullmatch(r"(.+?)\.(\d+)([+-]\d{2}:?\d{2})?", iso)
+                if mf:
+                    iso = f"{mf.group(1)}.{mf.group(2)[:6].ljust(6, '0')}{mf.group(3) or ''}"
+                d_u = _dt.fromisoformat(iso)
+                d_u = d_u.replace(tzinfo=_tz.utc) if d_u.tzinfo is None else d_u.astimezone(_tz.utc)
+                d_i = d_u + ist_delta
+                if d_i.microsecond:
+                    fs = f"{d_i.microsecond:06d}".rstrip("0")
+                    if len(fs) > 3:
+                        mv = round(d_i.microsecond / 1000.0)
+                        if mv >= 1000:
+                            ist_vals.append((d_i.replace(microsecond=0) + _td(seconds=1)).strftime("%Y-%m-%d %H:%M:%S IST"))
+                            continue
+                        fs = f"{mv:03d}".rstrip("0")
+                    if fs:
+                        ist_vals.append(f"{d_i:%Y-%m-%d %H:%M:%S}.{fs} IST")
+                        continue
+                ist_vals.append(d_i.strftime("%Y-%m-%d %H:%M:%S IST"))
+            except Exception:  # noqa: BLE001
+                ist_vals.append(str(ep_s))
+        if "Epoch (IST)" not in df_out.columns:
+            pos_idx = list(df_out.columns).index("Epoch (UTC)") + 1
+            df_out.insert(pos_idx, "Epoch (IST)", ist_vals)
+        else:
+            df_out["Epoch (IST)"] = ist_vals
+    return df_out
+# [NASA_FRAME_IST_FIX_END]
+
+
 def _find_active_ephemeris() -> Any | None:
-    """Locate the most recently propagated Ephemeris object in Streamlit session_state."""
-    ephem = st.session_state.get("latest_propagated_ephemeris")
-    if ephem is not None and getattr(ephem, "segments", None):
-        return ephem
-    for val in st.session_state.values():
-        if hasattr(val, "segments") and getattr(val, "satellite_name", None):
-            segs = getattr(val, "segments", [])
-            if segs and hasattr(segs[0], "states") and len(segs[0].states) > 1:
+    """Return the user's active propagated ephemeris, prioritizing sidebar mission_objects over stale demos."""
+    def _is_valid_ephem(obj: Any) -> bool:
+        segs = getattr(obj, "segments", None)
+        return bool(segs and hasattr(segs[0], "states") and len(segs[0].states) > 1)
+
+    def _ephem_name(obj: Any) -> str:
+        segs = getattr(obj, "segments", None)
+        if not segs:
+            return ""
+        return str(
+            getattr(segs[0], "satellite_name", None)
+            or (getattr(obj, "metadata", {}) or {}).get("satellite_name")
+            or ""
+        ).strip()
+
+    prefer_tab1 = bool(st.session_state.get("_od_prefer_tab1_ephem", False))
+    ep_latest = st.session_state.get("latest_propagated_ephemeris")
+
+    # 1. Explicit Tab 1 run wins only when triggered after sidebar launch
+    if prefer_tab1 and _is_valid_ephem(ep_latest):
+        return ep_latest
+
+    # 2. Otherwise always prioritize the satellite launched from the main sidebar (mission_objects)
+    objs = st.session_state.get("mission_objects")
+    if isinstance(objs, list) and objs:
+        chosen = str(st.session_state.get("_epoch_hdr_track") or "")
+        picked = None
+        if chosen:
+            chosen_name = chosen.split(". ", 1)[-1].strip()
+            for idx, entry in enumerate(objs):
+                if isinstance(entry, dict):
+                    nm = str(entry.get("name", "SATELLITE")).strip()
+                    if f"{idx + 1}. {nm}" == chosen or nm == chosen_name:
+                        picked = entry
+        if picked is None and isinstance(objs[-1], dict):
+            picked = objs[-1]
+        if isinstance(picked, dict) and _is_valid_ephem(picked.get("ephemeris")):
+            return picked["ephemeris"]
+
+    # 3. Fallback to explicit latest_propagated_ephemeris when sidebar is empty
+    if _is_valid_ephem(ep_latest):
+        return ep_latest
+
+    # 4. Last-resort scan (prefer non-demo tracks)
+    fallback_demo = None
+    for key, val in st.session_state.items():
+        if str(key).startswith("_"):
+            continue
+        if _is_valid_ephem(val):
+            nm = _ephem_name(val)
+            if nm in ("MEO-NAV-30DAY", "GEO-SAT-36K", "LEO-ISS-30DAY"):
+                fallback_demo = fallback_demo or val
+            else:
                 return val
-    return None
+    return fallback_demo
 
 
 def _run_preset_propagation(preset: str, duration_days: float, step_s: float) -> Any:
@@ -1515,19 +1773,119 @@ def render_orbit_determination_section() -> None:
         st.plotly_chart(fig_2d, width="stretch")
 
     with tab_csv:
+        # [NASA_TAB_CSV_TS_SELECTOR_START]
         st.subheader(
             "Exact Geodetic Coordinates (Latitude, Longitude, Altitude) & Destination"
         )
         st.caption(
-            "Computed in the rotating WGS84 Earth-fixed frame. Export the complete time-stamped "
-            "Latitude, Longitude, Altitude, and Destination dataset to CSV below."
+            "Computed in the rotating WGS84 Earth-fixed frame. Select IST, UTC, or Both below "
+            "to update both the table and exported CSV."
         )
         df_gt: pd.DataFrame | None = st.session_state.get("latest_ground_track_df")
+        _active_ep_csv = _find_active_ephemeris()
+        if _active_ep_csv is not None:
+            _seg_csv = _active_ep_csv.segments[0]
+            _states_csv = _seg_csv.states
+            _sat_csv = str(
+                getattr(_seg_csv, "satellite_name", None)
+                or (getattr(_active_ep_csv, "metadata", {}) or {}).get("satellite_name")
+                or "SATELLITE"
+            )
+            _ep0_csv = str(_states_csv[0].epoch)
+            _epn_csv = str(_states_csv[-1].epoch)
+            _stale_df = (
+                df_gt is None
+                or df_gt.empty
+                or "Satellite" not in df_gt.columns
+                or str(df_gt["Satellite"].iloc[0]) != _sat_csv
+                or len(df_gt) != len(_states_csv)
+                or (
+                    "Epoch (UTC)" in df_gt.columns
+                    and (
+                        str(df_gt["Epoch (UTC)"].iloc[0]) != _ep0_csv
+                        or str(df_gt["Epoch (UTC)"].iloc[-1]) != _epn_csv
+                    )
+                )
+            )
+            if _stale_df:
+                df_gt = _compute_ground_track_dataframe(_states_csv, _sat_csv)
+                st.session_state["latest_ground_track_df"] = df_gt
+
         if df_gt is None or df_gt.empty:
             st.info(
                 "Run any orbit in Tab 1, Tab 2, or the sidebar first to populate the table."
             )
         else:
+            from datetime import datetime as _dt_c, timedelta as _td_c, timezone as _tz_c
+            import re as _re_c
+
+            def _cell_to_ist_c(val: Any) -> str:
+                raw = str(val).strip()
+                if not raw or raw.upper().endswith(" IST"):
+                    return raw
+                if raw.upper().endswith(" UTC"):
+                    s = raw[:-4].strip()
+                elif raw.upper().endswith("Z"):
+                    s = raw[:-1].strip() + "+00:00"
+                else:
+                    s = raw
+                if " " in s and "T" not in s:
+                    s = s.replace(" ", "T", 1)
+                mf = _re_c.fullmatch(r"(.+?)\.(\d+)([+-]\d{2}:?\d{2})?", s)
+                if mf:
+                    s = f"{mf.group(1)}.{mf.group(2)[:6].ljust(6, '0')}{mf.group(3) or ''}"
+                try:
+                    du = _dt_c.fromisoformat(s)
+                    du = du.replace(tzinfo=_tz_c.utc) if du.tzinfo is None else du.astimezone(_tz_c.utc)
+                    di = du + _td_c(hours=5, minutes=30)
+                    if di.microsecond:
+                        fs = f"{di.microsecond:06d}".rstrip("0")
+                        if len(fs) > 3:
+                            mv = round(di.microsecond / 1000.0)
+                            if mv >= 1000:
+                                return (di.replace(microsecond=0) + _td_c(seconds=1)).strftime("%Y-%m-%d %H:%M:%S IST")
+                            fs = f"{mv:03d}".rstrip("0")
+                        if fs:
+                            return f"{di:%Y-%m-%d %H:%M:%S}.{fs} IST"
+                    return di.strftime("%Y-%m-%d %H:%M:%S IST")
+                except Exception:  # noqa: BLE001
+                    return raw
+
+            if "Epoch (UTC)" in df_gt.columns and "Epoch (IST)" not in df_gt.columns:
+                _p_idx = list(df_gt.columns).index("Epoch (UTC)") + 1
+                df_gt = df_gt.copy()
+                df_gt.insert(_p_idx, "Epoch (IST)", df_gt["Epoch (UTC)"].map(_cell_to_ist_c))
+                st.session_state["latest_ground_track_df"] = df_gt
+
+            _ts_opts = ["IST (UTC+05:30)", "UTC", "Both (IST + UTC)"]
+            if "gt_ts_format" not in st.session_state:
+                _g_def = st.session_state.get("_global_ts_mode", "IST (UTC+05:30)")
+                st.session_state["gt_ts_format"] = _g_def if _g_def in _ts_opts else "IST (UTC+05:30)"
+
+            def _on_gt_ts_change() -> None:
+                st.session_state["_global_ts_mode"] = st.session_state["gt_ts_format"]
+
+            ts_sel = st.radio(
+                "Timestamp Format (Table & CSV)",
+                _ts_opts,
+                horizontal=True,
+                key="gt_ts_format",
+                on_change=_on_gt_ts_change,
+            )
+
+            if "Satellite" in df_gt.columns and "Epoch (UTC)" in df_gt.columns:
+                _w0_u = str(df_gt["Epoch (UTC)"].iloc[0])
+                _wn_u = str(df_gt["Epoch (UTC)"].iloc[-1])
+                _w0_i = str(df_gt["Epoch (IST)"].iloc[0]) if "Epoch (IST)" in df_gt.columns else _cell_to_ist_c(_w0_u)
+                _wn_i = str(df_gt["Epoch (IST)"].iloc[-1]) if "Epoch (IST)" in df_gt.columns else _cell_to_ist_c(_wn_u)
+                if ts_sel == "UTC":
+                    _win_txt = f"`{_w0_u}` → `{_wn_u}`"
+                elif ts_sel.startswith("Both"):
+                    _win_txt = f"`{_w0_i}` → `{_wn_i}`  |  `{_w0_u}` → `{_wn_u}`"
+                else:
+                    _win_txt = f"`{_w0_i}` → `{_wn_i}`"
+                st.caption(f"Active satellite: **`{df_gt['Satellite'].iloc[0]}`**  •  Window: {_win_txt}")
+
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Total Ephemeris Points", f"{len(df_gt):,}")
             m2.metric(
@@ -1540,11 +1898,23 @@ def render_orbit_determination_section() -> None:
                 df_gt["Destination / Overflight Region"].iloc[-1],
             )
 
-            csv_bytes = df_gt.to_csv(index=False).encode("utf-8")
+            def _project_ts_cols(frame_df: pd.DataFrame) -> pd.DataFrame:
+                out_df = frame_df.copy()
+                if ts_sel == "UTC":
+                    if "Epoch (IST)" in out_df.columns:
+                        out_df = out_df.drop(columns=["Epoch (IST)"])
+                elif ts_sel.startswith("IST"):
+                    if "Epoch (UTC)" in out_df.columns and "Epoch (IST)" in out_df.columns:
+                        out_df = out_df.drop(columns=["Epoch (UTC)"])
+                return out_df
+
+            df_export = _project_ts_cols(df_gt)
+            _sfx = "utc" if ts_sel == "UTC" else ("ist_utc" if ts_sel.startswith("Both") else "ist")
+            csv_bytes = df_export.to_csv(index=False).encode("utf-8")
             st.download_button(
-                label="📥 Download Exact Lat, Lon, Altitude & Destination (CSV)",
+                label=f"📥 Download Exact Lat, Lon, Altitude & Destination ({_sfx.upper()} CSV)",
                 data=csv_bytes,
-                file_name=f"{df_gt['Satellite'].iloc[0]}_lat_lon_destination.csv",
+                file_name=f"{df_gt['Satellite'].iloc[0]}_lat_lon_destination_{_sfx}.csv",
                 mime="text/csv",
                 type="primary",
             )
@@ -1557,12 +1927,13 @@ def render_orbit_determination_section() -> None:
                 default=[],
                 key="gt_region_filter",
             )
-            df_view = (
+            df_filtered = (
                 df_gt[df_gt["Destination / Overflight Region"].isin(region_filter)]
                 if region_filter
                 else df_gt
             )
-            st.dataframe(df_view, width="stretch", hide_index=True, height=460)
+            st.dataframe(_project_ts_cols(df_filtered), width="stretch", hide_index=True, height=460)
+        # [NASA_TAB_CSV_TS_SELECTOR_END]
 
     with tab_od:
         _render_od_tab_content()

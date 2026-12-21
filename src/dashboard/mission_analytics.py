@@ -684,26 +684,153 @@ def build_ground_track_figure(
     target_info: dict[str, Any] | None = None,
     station: dict[str, Any] | None = None,
     max_points: int = 1200,
+    window_mode: str = "Auto",
+    target_dt_utc: datetime | None = None,
+    projection_type: str = "equirectangular",
 ) -> go.Figure:
-    """Build an interactive 2D Plotly Geo world ground-track map."""
-    stride = max(1, len(states) // max_points)
-    sampled_idx = list(range(0, len(states), stride))
-    if sampled_idx[-1] != len(states) - 1:
-        sampled_idx.append(len(states) - 1)
+    """Build a clean, Hermite-smoothed 2D Plotly Geo world ground-track map."""
+    import math as _math
+    from datetime import timedelta as _td
+
+    ist_delta = _td(hours=5, minutes=30)
+    mu_earth = 3.986004418e14
+    r_earth_m = 6_378_137.0
+
+    t0_dt = epochs_dt[0]
+    t_end_dt = epochs_dt[-1]
+    total_span_s = max(0.0, (t_end_dt - t0_dt).total_seconds())
+
+    # Estimate orbital period from reference state (vis-viva)
+    ref_s = states[len(states) // 2] if states else None
+    period_s = 5700.0
+    if ref_s is not None and hasattr(ref_s, "position_m") and hasattr(ref_s, "velocity_m_s"):
+        rx, ry, rz = ref_s.position_m.x, ref_s.position_m.y, ref_s.position_m.z
+        vx, vy, vz = ref_s.velocity_m_s.x, ref_s.velocity_m_s.y, ref_s.velocity_m_s.z
+        r_m = _math.sqrt(rx * rx + ry * ry + rz * rz)
+        v2 = vx * vx + vy * vy + vz * vz
+        inv_a = (2.0 / r_m - v2 / mu_earth) if r_m > 1.0 else 0.0
+        if inv_a > 1e-12:
+            a_m = 1.0 / inv_a
+            if 6_400_000.0 <= a_m <= 500_000_000.0:
+                period_s = 2.0 * _math.pi * _math.sqrt((a_m ** 3) / mu_earth)
+
+    if target_dt_utc is not None:
+        anchor_dt = target_dt_utc
+    elif target_info is not None and "elapsed_hr" in target_info:
+        anchor_dt = t0_dt + _td(hours=float(target_info["elapsed_hr"]))
+    else:
+        anchor_dt = t0_dt
+    anchor_dt = min(max(anchor_dt, t0_dt), t_end_dt)
+
+    wm = str(window_mode or "Auto")
+    span_orbits = total_span_s / max(1.0, period_s)
+
+    def _window_around(dur_s: float) -> tuple[datetime, datetime]:
+        if total_span_s <= dur_s:
+            return t0_dt, t_end_dt
+        half = 0.5 * dur_s
+        ws = anchor_dt - _td(seconds=half)
+        we = anchor_dt + _td(seconds=half)
+        if ws < t0_dt:
+            ws = t0_dt
+            we = min(t_end_dt, t0_dt + _td(seconds=dur_s))
+        elif we > t_end_dt:
+            we = t_end_dt
+            ws = max(t0_dt, t_end_dt - _td(seconds=dur_s))
+        return ws, we
+
+    if wm.startswith("1 Orbit"):
+        w_start, w_end = _window_around(period_s)
+        win_label = f"1 Orbit (~{period_s / 60.0:.0f} min)"
+    elif wm.startswith("2 Orbit"):
+        w_start, w_end = _window_around(2.0 * period_s)
+        win_label = f"2 Orbits (~{2.0 * period_s / 60.0:.0f} min)"
+    elif wm.startswith("6 Hour"):
+        w_start, w_end = _window_around(6.0 * 3600.0)
+        win_label = "6 Hours"
+    elif wm.startswith("1 Day"):
+        w_start, w_end = _window_around(86400.0)
+        win_label = "1 Day (24 hr)"
+    elif wm.startswith("Full"):
+        w_start, w_end = t0_dt, t_end_dt
+        win_label = f"Full Track ({span_orbits:.1f} orbits)"
+    else:
+        if span_orbits <= 3.0:
+            w_start, w_end = t0_dt, t_end_dt
+            win_label = f"Full Track ({span_orbits:.1f} orbits)"
+        else:
+            w_start, w_end = _window_around(period_s)
+            win_label = f"1 Orbit (~{period_s / 60.0:.0f} min)"
+
+    win_span_s = max(0.0, (w_end - w_start).total_seconds())
+    win_orbits = win_span_s / max(1.0, period_s)
+    is_dense_full = wm.startswith("Full") and win_orbits > 12.0
+    if is_dense_full:
+        target_pts = min(4500, max(int(max_points), int(win_orbits * 28)))
+    else:
+        target_pts = min(max(int(max_points), 1800), max(220, int(win_orbits * 220)))
+
+    t_arr = [(e - t0_dt).total_seconds() for e in epochs_dt]
+    t_ws = max(0.0, (w_start - t0_dt).total_seconds())
+    t_we = min(t_arr[-1] if t_arr else 0.0, (w_end - t0_dt).total_seconds())
 
     lats: list[float] = []
     lons: list[float] = []
     alts: list[float] = []
-    for i in sampled_idx:
-        s = states[i]
-        lat_d, lon_d, alt_km = xyz_to_geodetic_lat_lon_alt(
-            s.position_m.x, s.position_m.y, s.position_m.z, epochs_dt[i], frame_name
-        )
-        lats.append(lat_d)
-        lons.append(lon_d)
-        alts.append(alt_km)
+    hover_txt: list[str] = []
 
-    track_lats, track_lons = split_antimeridian_track(lats, lons)
+    if len(states) == 1 or t_we <= t_ws + 1e-6:
+        s0 = states[0]
+        la, lo, al = xyz_to_geodetic_lat_lon_alt(
+            s0.position_m.x, s0.position_m.y, s0.position_m.z, t0_dt, frame_name
+        )
+        lats, lons, alts = [la], [lo], [al]
+        hover_txt = [f"{t0_dt + ist_delta:%Y-%m-%d %H:%M:%S} IST<br>{t0_dt:%H:%M:%S} UTC<br>Alt: {al:.1f} km"]
+    else:
+        sample_ts = [t_ws + (t_we - t_ws) * k / (target_pts - 1) for k in range(target_pts)]
+        idx = 0
+        last_seg = len(t_arr) - 2
+        for t_q in sample_ts:
+            while idx < last_seg and t_arr[idx + 1] < t_q:
+                idx += 1
+            dt = t_arr[idx + 1] - t_arr[idx]
+            s0, s1 = states[idx], states[idx + 1]
+            if dt <= 1e-9 or not (hasattr(s0, "velocity_m_s") and hasattr(s1, "velocity_m_s")):
+                px, py, pz = s0.position_m.x, s0.position_m.y, s0.position_m.z
+            else:
+                u = max(0.0, min(1.0, (t_q - t_arr[idx]) / dt))
+                u2 = u * u
+                u3 = u2 * u
+                h00 = 2.0 * u3 - 3.0 * u2 + 1.0
+                h10 = u3 - 2.0 * u2 + u
+                h01 = -2.0 * u3 + 3.0 * u2
+                h11 = u3 - u2
+                px = h00 * s0.position_m.x + h10 * dt * s0.velocity_m_s.x + h01 * s1.position_m.x + h11 * dt * s1.velocity_m_s.x
+                py = h00 * s0.position_m.y + h10 * dt * s0.velocity_m_s.y + h01 * s1.position_m.y + h11 * dt * s1.velocity_m_s.y
+                pz = h00 * s0.position_m.z + h10 * dt * s0.velocity_m_s.z + h01 * s1.position_m.z + h11 * dt * s1.velocity_m_s.z
+            dt_q = t0_dt + _td(seconds=t_q)
+            la, lo, al = xyz_to_geodetic_lat_lon_alt(px, py, pz, dt_q, frame_name)
+            lats.append(la)
+            lons.append(lo)
+            alts.append(al)
+            la_s, lo_s = format_lat_lon(la, lo)
+            hover_txt.append(
+                f"{dt_q + ist_delta:%Y-%m-%d %H:%M:%S} IST<br>"
+                f"{dt_q:%Y-%m-%d %H:%M:%S} UTC<br>"
+                f"{la_s}, {lo_s} | Alt: {al:.1f} km"
+            )
+
+    track_lats: list[float | None] = []
+    track_lons: list[float | None] = []
+    track_txt: list[str] = []
+    for k, (la, lo, tx) in enumerate(zip(lats, lons, hover_txt)):
+        if k > 0 and abs(lo - lons[k - 1]) > 180.0:
+            track_lats.append(None)
+            track_lons.append(None)
+            track_txt.append("")
+        track_lats.append(la)
+        track_lons.append(lo)
+        track_txt.append(tx)
 
     fig = go.Figure()
     fig.add_trace(
@@ -711,13 +838,25 @@ def build_ground_track_figure(
             lat=track_lats,
             lon=track_lons,
             mode="lines",
-            name=f"{track_name} Ground Track",
-            line={"color": "#38bdf8", "width": 2.2},
-            hoverinfo="skip",
+            name=f"{track_name} ({win_label})",
+            text=track_txt,
+            line={
+                "color": "#38bdf8",
+                "width": 1.0 if is_dense_full else 2.6,
+            },
+            opacity=0.40 if is_dense_full else 0.95,
+            hovertemplate="%{text}<extra></extra>" if not is_dense_full else None,
+            hoverinfo="skip" if is_dense_full else "text",
         )
     )
 
-    init_lat, init_lon, init_alt = lats[0], lons[0], alts[0]
+    init_lat, init_lon, init_alt = xyz_to_geodetic_lat_lon_alt(
+        states[0].position_m.x,
+        states[0].position_m.y,
+        states[0].position_m.z,
+        t0_dt,
+        frame_name,
+    )
     init_lat_s, init_lon_s = format_lat_lon(init_lat, init_lon)
     fig.add_trace(
         go.Scattergeo(
@@ -727,15 +866,16 @@ def build_ground_track_figure(
             name="Initial Point (T0)",
             text=["T0"],
             textposition="top center",
-            textfont={"color": "#22c55e", "size": 12},
+            textfont={"color": "#22c55e", "size": 11},
             marker={
-                "size": 12,
+                "size": 10,
                 "color": "#22c55e",
-                "line": {"width": 2, "color": "#052e16"},
+                "line": {"width": 1.8, "color": "#052e16"},
             },
             hovertemplate=(
                 f"<b>INITIAL POINT (T0)</b><br>"
-                f"Epoch: {epochs_dt[0]:%Y-%m-%d %H:%M:%S} UTC<br>"
+                f"IST: {t0_dt + ist_delta:%Y-%m-%d %H:%M:%S} IST<br>"
+                f"UTC: {t0_dt:%Y-%m-%d %H:%M:%S} UTC<br>"
                 f"Location: {init_lat_s}, {init_lon_s}<br>"
                 f"Alt: {init_alt:.2f} km<extra></extra>"
             ),
@@ -748,23 +888,58 @@ def build_ground_track_figure(
         t_alt = float(target_info["alt_km"])
         t_hr = float(target_info["elapsed_hr"])
         t_lat_s, t_lon_s = format_lat_lon(t_lat, t_lon)
+
+        if t_alt > 0.0:
+            r_eq_km = r_earth_m / 1000.0
+            alpha = _math.acos(min(1.0, r_eq_km / (r_eq_km + t_alt)))
+            p1 = _math.radians(t_lat)
+            l1 = _math.radians(t_lon)
+            fp_raw_lat: list[float] = []
+            fp_raw_lon: list[float] = []
+            for deg_b in range(0, 361, 5):
+                brg = _math.radians(deg_b)
+                sin_p2 = _math.sin(p1) * _math.cos(alpha) + _math.cos(p1) * _math.sin(alpha) * _math.cos(brg)
+                p2 = _math.asin(max(-1.0, min(1.0, sin_p2)))
+                l2 = l1 + _math.atan2(
+                    _math.sin(brg) * _math.sin(alpha) * _math.cos(p1),
+                    _math.cos(alpha) - _math.sin(p1) * _math.sin(p2),
+                )
+                lo_deg = ((_math.degrees(l2) + 180.0) % 360.0) - 180.0
+                fp_raw_lat.append(_math.degrees(p2))
+                fp_raw_lon.append(lo_deg)
+            fp_lats, fp_lons = split_antimeridian_track(fp_raw_lat, fp_raw_lon)
+            fig.add_trace(
+                go.Scattergeo(
+                    lat=fp_lats,
+                    lon=fp_lons,
+                    mode="lines",
+                    name="Visibility Footprint",
+                    line={"color": "rgba(56, 189, 248, 0.72)", "width": 1.3, "dash": "dot"},
+                    hoverinfo="skip",
+                )
+            )
+
+        t_utc_lbl = f"{anchor_dt:%Y-%m-%d %H:%M:%S} UTC"
+        t_ist_lbl = f"{anchor_dt + ist_delta:%Y-%m-%d %H:%M:%S} IST"
         fig.add_trace(
             go.Scattergeo(
                 lat=[t_lat],
                 lon=[t_lon],
                 mode="markers+text",
-                name=f"After-Epoch (T+{t_hr:.2f}h)",
-                text=[f"T+{t_hr:.1f}h"],
+                name=f"Satellite (T+{t_hr:.2f}h)",
+                text=[f"{track_name}"],
                 textposition="bottom center",
-                textfont={"color": "#38bdf8", "size": 12},
+                textfont={"color": "#e0f2fe", "size": 11},
                 marker={
                     "size": 13,
                     "symbol": "diamond",
                     "color": "#38bdf8",
-                    "line": {"width": 2, "color": "#e0f2fe"},
+                    "line": {"width": 2, "color": "#ffffff"},
                 },
                 hovertemplate=(
-                    f"<b>AFTER-EPOCH (T+{t_hr:.2f} hr)</b><br>"
+                    f"<b>{track_name} (T+{t_hr:.2f} hr)</b><br>"
+                    f"IST: {t_ist_lbl}<br>"
+                    f"UTC: {t_utc_lbl}<br>"
                     f"Location: {t_lat_s}, {t_lon_s}<br>"
                     f"Alt: {t_alt:.2f} km<extra></extra>"
                 ),
@@ -784,12 +959,12 @@ def build_ground_track_figure(
                 name=f"Station: {gs_name}",
                 text=[gs_name],
                 textposition="top right",
-                textfont={"color": "#f59e0b", "size": 11},
+                textfont={"color": "#fbbf24", "size": 11},
                 marker={
                     "size": 11,
                     "symbol": "triangle-up",
                     "color": "#f59e0b",
-                    "line": {"width": 1.5, "color": "#fef3c7"},
+                    "line": {"width": 1.5, "color": "#fffbeb"},
                 },
                 hovertemplate=(
                     f"<b>GROUND STATION: {gs_name}</b><br>"
@@ -798,34 +973,55 @@ def build_ground_track_figure(
             )
         )
 
-    fig.update_geos(
-        projection_type="natural earth",
-        showcoastlines=True,
-        coastlinecolor="#475569",
-        showland=True,
-        landcolor="#0f172a",
-        showocean=True,
-        oceancolor="#030712",
-        showcountries=True,
-        countrycolor="#334155",
-        showlakes=True,
-        lakecolor="#082f49",
-        lataxis={"showgrid": True, "gridcolor": "#1e293b", "dtick": 30},
-        lonaxis={"showgrid": True, "gridcolor": "#1e293b", "dtick": 30},
-        bgcolor="#030712",
-    )
+    proj_key = str(projection_type or "equirectangular").lower()
+    if proj_key not in ("equirectangular", "natural earth", "orthographic"):
+        proj_key = "equirectangular"
+
+    geo_cfg: dict[str, Any] = {
+        "projection_type": proj_key,
+        "resolution": 110,
+        "showframe": True,
+        "framecolor": "#334155",
+        "showland": True,
+        "landcolor": "#1e2f47",
+        "showocean": True,
+        "oceancolor": "#071324",
+        "showlakes": True,
+        "lakecolor": "#071324",
+        "showcoastlines": True,
+        "coastlinecolor": "#6ea8fe",
+        "coastlinewidth": 0.9,
+        "showcountries": True,
+        "countrycolor": "#334155",
+        "countrywidth": 0.6,
+        "lataxis": {"showgrid": True, "gridcolor": "rgba(148,163,184,0.18)", "dtick": 30},
+        "lonaxis": {"showgrid": True, "gridcolor": "rgba(148,163,184,0.18)", "dtick": 30},
+        "bgcolor": "#040a16",
+    }
+    if proj_key == "orthographic" and target_info is not None:
+        geo_cfg["projection_rotation"] = {
+            "lat": float(target_info["lat_deg"]),
+            "lon": float(target_info["lon_deg"]),
+        }
+    elif proj_key == "equirectangular":
+        geo_cfg["lataxis"]["range"] = [-90, 90]
+        geo_cfg["lonaxis"]["range"] = [-180, 180]
+
+    fig.update_geos(**geo_cfg)
     fig.update_layout(
-        margin={"l": 0, "r": 0, "t": 10, "b": 0},
-        height=420,
-        paper_bgcolor="#030712",
-        plot_bgcolor="#030712",
+        height=480,
+        paper_bgcolor="#040a16",
+        plot_bgcolor="#040a16",
+        font={"color": "#e2e8f0"},
+        margin={"l": 6, "r": 6, "t": 38, "b": 6},
         legend={
             "orientation": "h",
             "yanchor": "bottom",
             "y": 1.01,
             "xanchor": "left",
-            "x": 0.01,
-            "font": {"color": "#e2e8f0", "size": 11},
+            "x": 0.0,
+            "font": {"size": 11, "color": "#cbd5e1"},
+            "bgcolor": "rgba(4,10,22,0.0)",
         },
     )
     return fig
