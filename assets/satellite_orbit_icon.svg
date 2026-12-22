@@ -1,78 +1,93 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
   <defs>
-    <radialGradient id="bgGrad" cx="50%" cy="45%" r="60%">
-      <stop offset="0%" stop-color="#0f2342"/>
-      <stop offset="65%" stop-color="#081226"/>
-      <stop offset="100%" stop-color="#040914"/>
+    <linearGradient id="bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#0b172d"/>
+      <stop offset="55%" stop-color="#0f2140"/>
+      <stop offset="100%" stop-color="#060c18"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="50%" cy="50%" r="45%">
+      <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.28"/>
+      <stop offset="100%" stop-color="#0b172d" stop-opacity="0"/>
     </radialGradient>
-    <radialGradient id="atmoGlow" cx="50%" cy="50%" r="50%">
-      <stop offset="72%" stop-color="#38bdf8" stop-opacity="0.0"/>
-      <stop offset="88%" stop-color="#38bdf8" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#0ea5e9" stop-opacity="0.0"/>
-    </radialGradient>
-    <radialGradient id="earthOcean" cx="36%" cy="32%" r="68%">
+    <radialGradient id="earth" cx="38%" cy="34%" r="65%">
       <stop offset="0%" stop-color="#38bdf8"/>
-      <stop offset="45%" stop-color="#0284c7"/>
-      <stop offset="85%" stop-color="#0c4a6e"/>
-      <stop offset="100%" stop-color="#062840"/>
+      <stop offset="45%" stop-color="#1d6fa5"/>
+      <stop offset="100%" stop-color="#0a2540"/>
     </radialGradient>
-    <linearGradient id="panelGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#60a5fa"/>
-      <stop offset="50%" stop-color="#2563eb"/>
-      <stop offset="100%" stop-color="#1d4ed8"/>
+    <linearGradient id="cyanOrbit" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#06b6d4"/>
+      <stop offset="50%" stop-color="#67e8f9"/>
+      <stop offset="100%" stop-color="#22d3ee"/>
     </linearGradient>
-    <linearGradient id="busGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#fde047"/>
+    <linearGradient id="amberOrbit" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#fbbf24"/>
       <stop offset="55%" stop-color="#f59e0b"/>
-      <stop offset="100%" stop-color="#b45309"/>
+      <stop offset="100%" stop-color="#fde68a"/>
     </linearGradient>
-    <clipPath id="earthClip">
-      <circle cx="256" cy="268" r="142"/>
+    <clipPath id="globeClip">
+      <circle cx="128" cy="128" r="56"/>
     </clipPath>
   </defs>
-  <rect x="16" y="16" width="480" height="480" rx="108" fill="url(#bgGrad)" stroke="#1e3a5f" stroke-width="6"/>
-  <g fill="#e2e8f0" opacity="0.85">
-    <circle cx="96" cy="108" r="3.2"/>
-    <circle cx="152" cy="76" r="2.0"/>
-    <circle cx="418" cy="96" r="2.6"/>
-    <circle cx="436" cy="392" r="3.0"/>
-    <circle cx="88" cy="388" r="2.4"/>
-    <circle cx="132" cy="434" r="1.8"/>
-    <circle cx="368" cy="442" r="2.2"/>
-    <circle cx="290" cy="72" r="2.0"/>
+
+  <!-- Rounded-square badge -->
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#bg)" stroke="#1e3a5f" stroke-width="3"/>
+  <rect x="18" y="18" width="220" height="220" rx="46" fill="none" stroke="#38bdf8" stroke-opacity="0.28" stroke-width="1.5"/>
+  <circle cx="128" cy="128" r="96" fill="url(#glow)"/>
+
+  <!-- Telemetry reticle -->
+  <circle cx="128" cy="128" r="88" fill="none" stroke="#38bdf8" stroke-opacity="0.18" stroke-width="1.2" stroke-dasharray="6 8"/>
+  <line x1="128" y1="28" x2="128" y2="54" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.8"/>
+  <line x1="128" y1="202" x2="128" y2="228" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.8"/>
+  <line x1="28" y1="128" x2="54" y2="128" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.8"/>
+  <line x1="202" y1="128" x2="228" y2="128" stroke="#38bdf8" stroke-opacity="0.45" stroke-width="1.8"/>
+
+  <!-- Stars -->
+  <circle cx="48" cy="64" r="1.8" fill="#e0f2fe" opacity="0.8"/>
+  <circle cx="204" cy="186" r="2" fill="#fde68a" opacity="0.8"/>
+  <circle cx="56" cy="194" r="1.4" fill="#bae6fd" opacity="0.65"/>
+  <circle cx="182" cy="48" r="1.4" fill="#bae6fd" opacity="0.6"/>
+
+  <!-- Earth globe -->
+  <circle cx="128" cy="128" r="56" fill="url(#earth)" stroke="#7dd3fc" stroke-opacity="0.45" stroke-width="1.5"/>
+  <g clip-path="url(#globeClip)" opacity="0.85">
+    <!-- Subtle meridians & parallels -->
+    <ellipse cx="128" cy="128" rx="28" ry="56" fill="none" stroke="#bae6fd" stroke-opacity="0.22" stroke-width="1.1"/>
+    <line x1="72" y1="128" x2="184" y2="128" stroke="#bae6fd" stroke-opacity="0.24" stroke-width="1.1"/>
+    <line x1="76" y1="104" x2="180" y2="104" stroke="#bae6fd" stroke-opacity="0.18" stroke-width="1"/>
+    <line x1="76" y1="152" x2="180" y2="152" stroke="#bae6fd" stroke-opacity="0.18" stroke-width="1"/>
+    <!-- Stylized continents -->
+    <path d="M90 96 C98 90, 114 94, 116 104 C118 112, 108 116, 104 126 C100 136, 112 146, 108 162 C102 164, 96 154, 94 142 C88 130, 82 112, 90 96 Z" fill="#67b8d6" fill-opacity="0.52"/>
+    <path d="M132 88 C148 86, 166 96, 164 112 C162 122, 148 124, 142 134 C138 144, 146 156, 140 168 C132 162, 128 146, 130 130 C130 116, 126 100, 132 88 Z" fill="#7ec8e3" fill-opacity="0.48"/>
   </g>
-  <g transform="rotate(-28 256 268)">
-    <path d="M 42 268 A 214 78 0 0 1 470 268" fill="none" stroke="#38bdf8" stroke-width="5" stroke-dasharray="10 8" opacity="0.45"/>
-  </g>
-  <circle cx="256" cy="268" r="168" fill="url(#atmoGlow)"/>
-  <circle cx="256" cy="268" r="142" fill="url(#earthOcean)"/>
-  <g clip-path="url(#earthClip)" fill="#22c55e" opacity="0.88">
-    <path d="M 218 156 C 248 146, 305 154, 336 182 C 356 200, 352 228, 332 246 C 318 260, 314 288, 302 302 C 292 282, 282 258, 268 252 C 254 248, 256 286, 244 334 C 230 356, 206 346, 200 314 C 194 284, 180 264, 188 238 C 196 214, 224 210, 232 194 C 216 184, 202 166, 218 156 Z"/>
-    <path d="M 116 198 C 138 192, 158 208, 156 232 C 154 252, 138 266, 148 288 C 160 310, 154 348, 136 366 C 118 352, 108 292, 116 198 Z"/>
-    <path d="M 150 184 C 190 172, 244 178, 282 196 C 254 202, 200 196, 150 184 Z" fill="#ffffff" opacity="0.30"/>
-    <path d="M 230 326 C 276 316, 326 324, 362 342 C 324 348, 272 342, 230 326 Z" fill="#ffffff" opacity="0.24"/>
-  </g>
-  <circle cx="256" cy="268" r="142" fill="none" stroke="#7dd3fc" stroke-width="3.5" opacity="0.65"/>
-  <g transform="rotate(-28 256 268)">
-    <path d="M 470 268 A 214 78 0 0 1 42 268" fill="none" stroke="#38bdf8" stroke-width="7.5" stroke-linecap="round" opacity="0.95"/>
-    <path d="M 470 268 A 214 78 0 0 1 180 341" fill="none" stroke="#bae6fd" stroke-width="3.5" stroke-linecap="round" opacity="0.9"/>
-  </g>
-  <g transform="translate(382, 136) rotate(-28)">
-    <path d="M -16 36 A 22 22 0 0 1 16 36" fill="none" stroke="#38bdf8" stroke-width="3.2" stroke-linecap="round" opacity="0.85"/>
-    <path d="M -26 48 A 36 36 0 0 1 26 48" fill="none" stroke="#38bdf8" stroke-width="2.6" stroke-linecap="round" opacity="0.55"/>
-    <line x1="-92" y1="0" x2="92" y2="0" stroke="#cbd5e1" stroke-width="5"/>
-    <rect x="-96" y="-22" width="62" height="44" rx="5" fill="url(#panelGrad)" stroke="#e0f2fe" stroke-width="2.5"/>
-    <line x1="-75" y1="-22" x2="-75" y2="22" stroke="#93c5fd" stroke-width="1.6" opacity="0.8"/>
-    <line x1="-55" y1="-22" x2="-55" y2="22" stroke="#93c5fd" stroke-width="1.6" opacity="0.8"/>
-    <line x1="-96" y1="0" x2="-34" y2="0" stroke="#93c5fd" stroke-width="1.6" opacity="0.8"/>
-    <rect x="34" y="-22" width="62" height="44" rx="5" fill="url(#panelGrad)" stroke="#e0f2fe" stroke-width="2.5"/>
-    <line x1="55" y1="-22" x2="55" y2="22" stroke="#93c5fd" stroke-width="1.6" opacity="0.8"/>
-    <line x1="75" y1="-22" x2="75" y2="22" stroke="#93c5fd" stroke-width="1.6" opacity="0.8"/>
-    <line x1="34" y1="0" x2="96" y2="0" stroke="#93c5fd" stroke-width="1.6" opacity="0.8"/>
-    <rect x="-24" y="-26" width="48" height="52" rx="8" fill="url(#busGrad)" stroke="#fef08a" stroke-width="2.8"/>
-    <rect x="-14" y="-16" width="28" height="20" rx="3" fill="#fef9c3" opacity="0.35"/>
-    <path d="M -14 26 Q 0 38 14 26" fill="#e2e8f0" stroke="#94a3b8" stroke-width="2"/>
-    <line x1="0" y1="26" x2="0" y2="36" stroke="#f8fafc" stroke-width="2.5"/>
-    <circle cx="0" cy="37" r="3.2" fill="#38bdf8"/>
+
+  <!-- Amber orbital path -->
+  <ellipse cx="128" cy="128" rx="92" ry="38" fill="none" stroke="url(#amberOrbit)" stroke-width="4.2" transform="rotate(38 128 128)"/>
+
+  <!-- Cyan predicted orbital path -->
+  <ellipse cx="128" cy="128" rx="94" ry="36" fill="none" stroke="url(#cyanOrbit)" stroke-width="4.5" transform="rotate(-36 128 128)"/>
+
+  <!-- Tracking nodes -->
+  <circle cx="58" cy="74" r="5" fill="#fde68a" stroke="#0b172d" stroke-width="2"/>
+  <circle cx="195" cy="182" r="4.5" fill="#fbbf24" stroke="#0b172d" stroke-width="2"/>
+  <circle cx="55" cy="184" r="5" fill="#67e8f9" stroke="#0b172d" stroke-width="2"/>
+
+  <!-- Satellite on upper-right orbit arc -->
+  <g transform="translate(186 70) rotate(38)">
+    <!-- Solar panels -->
+    <rect x="-34" y="-8" width="22" height="16" rx="2" fill="#1d4ed8" stroke="#93c5fd" stroke-width="1.5"/>
+    <line x1="-27" y1="-8" x2="-27" y2="8" stroke="#93c5fd" stroke-width="0.9" opacity="0.7"/>
+    <line x1="-20" y1="-8" x2="-20" y2="8" stroke="#93c5fd" stroke-width="0.9" opacity="0.7"/>
+    <line x1="-34" y1="0" x2="-12" y2="0" stroke="#93c5fd" stroke-width="0.9" opacity="0.7"/>
+    <rect x="12" y="-8" width="22" height="16" rx="2" fill="#1d4ed8" stroke="#93c5fd" stroke-width="1.5"/>
+    <line x1="19" y1="-8" x2="19" y2="8" stroke="#93c5fd" stroke-width="0.9" opacity="0.7"/>
+    <line x1="26" y1="-8" x2="26" y2="8" stroke="#93c5fd" stroke-width="0.9" opacity="0.7"/>
+    <line x1="12" y1="0" x2="34" y2="0" stroke="#93c5fd" stroke-width="0.9" opacity="0.7"/>
+    <!-- Body & struts -->
+    <line x1="-12" y1="0" x2="12" y2="0" stroke="#e2e8f0" stroke-width="2.5"/>
+    <rect x="-8" y="-10" width="16" height="20" rx="3" fill="#e2e8f0" stroke="#334155" stroke-width="1.2"/>
+    <rect x="-5" y="-5" width="10" height="10" rx="1.5" fill="#fbbf24"/>
+    <!-- Dish -->
+    <path d="M-9 14 Q0 23 9 14" fill="#cbd5e1" stroke="#475569" stroke-width="1.2"/>
+    <line x1="0" y1="10" x2="0" y2="18" stroke="#e2e8f0" stroke-width="1.6"/>
   </g>
 </svg>

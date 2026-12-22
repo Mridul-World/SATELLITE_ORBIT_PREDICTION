@@ -1958,6 +1958,10 @@ with st.sidebar:
             value=30.0,
             step=1.0,
         )
+        # [DATE_RANGE_DURATION_SYNC_START]
+        if st.session_state.get('_dr_range_active') and float(st.session_state.get('_dr_duration_days', 0.0)) > 0.0:
+            duration_days = float(st.session_state['_dr_duration_days'])
+        # [DATE_RANGE_DURATION_SYNC_END]
         start_delay_hours = h2.number_input(
             "Start After (hr)",
             min_value=0.0,
@@ -2624,6 +2628,12 @@ globe_payload = [
     for obj in mission_objects
 ]
 
+# [DATE_RANGE_PROPAGATION_START]
+from datetime import datetime as _dr_dt, timezone as _dr_tz
+from src.ui.date_range_controls import render_propagation_controls as _render_dr_controls
+_dr_seed = st.session_state.setdefault('_dr_seed_utc', _dr_dt.now(_dr_tz.utc))
+_render_dr_controls(default_epoch_utc=_dr_seed, frame_name='EME2000')
+# [DATE_RANGE_PROPAGATION_END]
 _render_interactive_epoch_header()
 components.html(
     _inject_epoch_markers_into_globe_html(
